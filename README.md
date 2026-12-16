@@ -42,20 +42,25 @@ an assembly error.
 - Basic instructions: integer ALU, shifts, `mult`/`div` and HI/LO, `mul`, `madd`/`msub`,
   `clz`/`clo`, `movz`/`movn`, all loads and stores including `lwl`/`lwr`/`swl`/`swr` and
   `ll`/`sc`, branches, jumps.
+- Floating point (coprocessor 1): single and double arithmetic, `sqrt`/`abs`/`neg`/`mov`,
+  `cvt`, `round`/`trunc`/`ceil`/`floor`, `c.eq`/`c.lt`/`c.le` with condition flags 0-7,
+  `bc1t`/`bc1f`, conditional moves, `mfc1`/`mtc1`, `lwc1`/`swc1`/`ldc1`/`sdc1` and the
+  `l.s`/`s.s`/`l.d`/`s.d` and `mfc1.d`/`mtc1.d` pseudo-instructions. Floats print like
+  Java's `Float.toString`, as in MARS.
 - Pseudo-instructions: `li`, `la`, `move`, `neg`, `not`, `abs`, `b`, `beqz`/`bnez`,
   `blt`/`bgt`/`ble`/`bge` (and unsigned), `seq`/`sne`/`sge`/`sgt`/`sle` (and unsigned),
   `rol`/`ror`, `mulu`, three-operand `div`/`rem`, `subi`, immediates of any size on ALU
   instructions and branches, and loads/stores from `label`, `label+4` or `label($reg)`.
 - Directives: `.text`, `.data`, `.word`, `.half`, `.byte`, `.ascii`, `.asciiz`, `.space`,
   `.align`, `.float`, `.double`, `.eqv`, `.globl`, and `value:count` repetition.
-- Syscalls 1, 4, 5, 8–17, 30, 32, 34–36, 40–42. Seeded random numbers (40–42) use the
+- Syscalls 1–17, 30, 32, 34–36, 40–44. Seeded random numbers (40–44) use the
   same algorithm as `java.util.Random`, so they match MARS.
 - Runtime errors (overflow on `add`/`addi`/`sub`, misaligned or out-of-range access,
   `break`) stop the program with a MARS-style message and the source line.
 
 ## Not yet
 
-Floating point (coprocessor 1), exception handlers (`.ktext`, coprocessor 0), `.macro`,
+Exception handlers (`.ktext`, coprocessor 0), `.macro`,
 `.include`, memory-mapped I/O, and the graphical interface.
 
 ## License

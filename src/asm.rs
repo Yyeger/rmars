@@ -529,6 +529,9 @@ impl Asm {
     // ---------------------------------------------------------- instructions
 
     fn ins(&self, o: &mut Out, m: &str, ops: &[Op]) -> Res<()> {
+        if m.contains('.') || FP_OPS.contains(&m) {
+            return self.fp(o, m, ops);
+        }
         let reg = |k: usize| match ops.get(k) {
             Some(Op::Reg(r)) => Ok(*r as u32),
             _ => Err(format!("\"{m}\": operand {} must be a register", k + 1)),
@@ -911,4 +914,114 @@ impl Asm {
         o.w.push(i(op, rs, rt, off as u32));
         Ok(())
     }
+
+    /// Coprocessor 1 (floating point) instructions and their pseudo-instructions.
+    fn fp(&self, o: &mut Out, m: &str, ops: &[Op]) -> Res<()> {
+        let unknown = || format!("\"{m}\" is not a recognized instruction");
+        let sd = |s: &str| match s {
+            "s" => Ok(16),
+            "d" => Ok(17),
+            _ => Err(unknown()),
+        };
+        let fmt = |s: &str| if s == "w" { Ok(20) } else { sd(s) };
+        let reg = |k: usize| match ops.get(k) {
+            Some(Op::Reg(r)) => Ok(*r as u32),
+            _ => Err(format!("\"{m}\": operand {} must be a register", k + 1)),
+        };
+        // Doubles live in register pairs named by the even register.
+        let freg = |k: usize, f: u32| match ops.get(k) {
+            Some(Op::FReg(r)) if f == 17 && r % 2 == 1 => Err(format!("\"{m}\": $f{r} is odd; doubles need an even register")),
+            Some(Op::FReg(r)) => Ok(*r as u32),
+            _ => Err(format!("\"{m}\": operand {} must be a floating-point register", k + 1)),
+        };
+        let cc_at = |k: usize| match ops.get(k) {
+            None => Ok(0),
+            Some(Op::Val(Expr { sym: None, off: n @ 0..=7 })) => Ok(*n as u32),
+            _ => Err(format!("\"{m}\": condition flag must be 0-7")),
+        };
+        let arity = |lo: usize, hi: usize| {
+            if (lo..=hi).contains(&ops.len()) { Ok(()) } else { Err(format!("\"{m}\": wrong number of operands")) }
+        };
+        let cop = |f: u32, ft: u32, fs: u32, fd: u32, funct: u32| 17 << 26 | f << 21 | ft << 16 | fs << 11 | fd << 6 | funct;
+        let pos = |list: &[&str], x: &str| list.iter().position(|y| *y == x).unwrap() as u32;
+
+        let word = match m.split('.').collect::<Vec<_>>().as_slice() {
+            [op @ ("add" | "sub" | "mul" | "div"), f] => {
+                let f = sd(f)?;
+                arity(3, 3)?;
+                cop(f, freg(2, f)?, freg(1, f)?, freg(0, f)?, pos(&["add", "sub", "mul", "div"], op))
+            }
+            [op @ ("sqrt" | "abs" | "mov" | "neg"), f] => {
+                let f = sd(f)?;
+                arity(2, 2)?;
+                cop(f, 0, freg(1, f)?, freg(0, f)?, 4 + pos(&["sqrt", "abs", "mov", "neg"], op))
+            }
+            [op @ ("round" | "trunc" | "ceil" | "floor"), "w", f] => {
+                let f = sd(f)?;
+                arity(2, 2)?;
+                cop(f, 0, freg(1, f)?, freg(0, 20)?, 12 + pos(&["round", "trunc", "ceil", "floor"], op))
+            }
+            ["cvt", to, from] if to != from => {
+                let (t, f) = (fmt(to)?, fmt(from)?);
+                arity(2, 2)?;
+                cop(f, 0, freg(1, f)?, freg(0, t)?, [32, 33, 36][(t - 16).min(2) as usize])
+            }
+            ["c", cond @ ("eq" | "lt" | "le"), f] => {
+                let f = sd(f)?;
+                arity(2, 3)?;
+                let (cc, k) = if ops.len() == 3 { (cc_at(0)?, 1) } else { (0, 0) };
+                let code = [2, 12, 14][pos(&["eq", "lt", "le"], cond) as usize];
+                cop(f, freg(k + 1, f)?, freg(k, f)?, cc << 2, 0x30 | code)
+            }
+            [op @ ("movf" | "movt"), f] => {
+                let f = sd(f)?;
+                arity(2, 3)?;
+                cop(f, cc_at(2)? << 2 | (*op == "movt") as u32, freg(1, f)?, freg(0, f)?, 17)
+            }
+            [op @ ("movz" | "movn"), f] => {
+                let f = sd(f)?;
+                arity(3, 3)?;
+                cop(f, reg(2)?, freg(1, f)?, freg(0, f)?, if *op == "movz" { 18 } else { 19 })
+            }
+            [op @ ("movf" | "movt")] => {
+                arity(2, 3)?;
+                r(0, reg(1)?, cc_at(2)? << 2 | (*op == "movt") as u32, reg(0)?, 0, 1)
+            }
+            [op @ ("mfc1" | "mtc1")] => {
+                arity(2, 2)?;
+                cop(if *op == "mfc1" { 0 } else { 4 }, reg(0)?, freg(1, 16)?, 0, 0)
+            }
+            [op @ ("mfc1" | "mtc1"), "d"] => {
+                arity(2, 2)?;
+                let (rt, fs) = (reg(0)?, freg(1, 17)?);
+                if rt == 31 {
+                    return Err(format!("\"{m}\": needs two registers, $31 is the last"));
+                }
+                let f = if *op == "mfc1" { 0 } else { 4 };
+                o.w.push(cop(f, rt, fs, 0, 0));
+                cop(f, rt + 1, fs + 1, 0, 0)
+            }
+            [op @ ("bc1t" | "bc1f")] => {
+                arity(1, 2)?;
+                let cc = if ops.len() == 2 { cc_at(0)? } else { 0 };
+                let Some(Op::Val(e)) = ops.last() else { return Err(format!("\"{m}\": expected a label")) };
+                return self.branch(o, 17, 8, cc << 2 | (*op == "bc1t") as u32, e);
+            }
+            [op @ ("lwc1" | "swc1" | "ldc1" | "sdc1")] | ["l" | "s", op @ ("s" | "d")] => {
+                arity(2, 2)?;
+                let (code, f) = match (m.as_bytes()[0], *op) {
+                    (b'l', "lwc1" | "s") => (49, 16),
+                    (b's', "swc1" | "s") => (57, 16),
+                    (b'l', _) => (53, 17),
+                    _ => (61, 17),
+                };
+                return self.mem_op(o, code, freg(0, f)?, &ops[1]);
+            }
+            _ => return Err(unknown()),
+        };
+        o.w.push(word);
+        Ok(())
+    }
 }
+
+const FP_OPS: [&str; 10] = ["mfc1", "mtc1", "bc1t", "bc1f", "lwc1", "swc1", "ldc1", "sdc1", "movf", "movt"];

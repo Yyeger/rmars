@@ -37,6 +37,10 @@ pub struct Cpu {
     pub hi: u32,
     pub lo: u32,
     pub pc: u32,
+    /// Coprocessor 1 registers; a double uses an even/odd pair, low word in the even one.
+    pub f: [u32; 32],
+    /// Coprocessor 1 condition flags 0-7.
+    pub fcc: u8,
     pub mem: Memory,
     text_end: u32,
     heap: u32,
@@ -62,6 +66,8 @@ impl Cpu {
             hi: 0,
             lo: 0,
             pc: TEXT_BASE,
+            f: [0; 32],
+            fcc: 0,
             mem,
             text_end,
             heap: HEAP_BASE,
@@ -99,6 +105,11 @@ impl Cpu {
         match op {
             0 => match w & 63 {
                 0 => self.regs[rd] = t << sh,
+                1 => {
+                    if self.flag(rt >> 2) == (rt & 1 == 1) {
+                        self.regs[rd] = s; // movf / movt
+                    }
+                }
                 2 => self.regs[rd] = t >> sh,
                 3 => self.regs[rd] = ((t as i32) >> sh) as u32,
                 4 => self.regs[rd] = t << (s & 31),
@@ -229,6 +240,20 @@ impl Cpu {
                     self.store(addr.wrapping_add(k), 1, t >> (8 * k))?;
                 }
             }
+            17 => self.cop1(w, branch)?,
+            49 => self.f[rt] = self.load(addr, 4)?,
+            57 => self.store(addr, 4, self.f[rt])?,
+            53 => {
+                self.check(addr, 8, false)?;
+                let v = (self.load(addr.wrapping_add(4), 4)? as u64) << 32 | self.load(addr, 4)? as u64;
+                self.dset(rt, v)?;
+            }
+            61 => {
+                self.check(addr, 8, true)?;
+                let v = self.dget(rt)?;
+                self.store(addr, 4, v as u32)?;
+                self.store(addr.wrapping_add(4), 4, (v >> 32) as u32)?;
+            }
             56 => {
                 self.store(addr, 4, t)?;
                 self.regs[rt] = 1; // sc always succeeds: single-threaded
@@ -236,6 +261,106 @@ impl Cpu {
             _ => return Err(reserved(w)),
         }
         Ok(None)
+    }
+
+    fn cop1(&mut self, w: u32, branch: u32) -> Res<()> {
+        let fmt = (w >> 21) & 31;
+        let (ft, fs, fd) = ((w >> 16) as usize & 31, (w >> 11) as usize & 31, (w >> 6) as usize & 31);
+        let funct = w & 63;
+        match (fmt, funct) {
+            (0, _) => self.regs[ft] = self.f[fs], // mfc1
+            (4, _) => self.f[fs] = self.regs[ft], // mtc1
+            (8, _) => {
+                if self.flag(ft >> 2) == (ft & 1 == 1) {
+                    self.pc = branch; // bc1t / bc1f
+                }
+            }
+            (16 | 17, 0..=4 | 5 | 7) => {
+                let a = self.fget(fs, fmt)?;
+                let b = if funct < 4 { self.fget(ft, fmt)? } else { 0.0 };
+                // Singles are computed in f64 and rounded once: exact for + - * / sqrt.
+                let v = [a + b, a - b, a * b, a / b, a.sqrt(), a.abs(), 0.0, -a][funct as usize];
+                self.fset(fd, fmt, v)?;
+            }
+            (16 | 17, 6) => self.fmov(fd, fs, fmt)?,
+            (16 | 17, 17) if self.flag(ft >> 2) == (ft & 1 == 1) => self.fmov(fd, fs, fmt)?,
+            (16 | 17, 18) if self.regs[ft] == 0 => self.fmov(fd, fs, fmt)?,
+            (16 | 17, 19) if self.regs[ft] != 0 => self.fmov(fd, fs, fmt)?,
+            (16 | 17, 17..=19) => {}
+            (16 | 17, 12..=15) => {
+                let a = self.fget(fs, fmt)?;
+                let v = match funct {
+                    12 => a.round_ties_even(),
+                    13 => a.trunc(),
+                    14 => a.ceil(),
+                    _ => a.floor(),
+                };
+                // MARS gives Integer.MAX_VALUE for NaN and out-of-range values.
+                let ok = (i32::MIN as f64..=i32::MAX as f64).contains(&v);
+                self.f[fd] = if ok { v as i32 as u32 } else { i32::MAX as u32 };
+            }
+            (16 | 17 | 20, 32 | 33) => self.fset(fd, funct - 16, self.fget(fs, fmt)?)?,
+            (16 | 17, 36) => self.f[fd] = self.fget(fs, fmt)? as i32 as u32, // saturating, like Java's (int)
+            (16 | 17, 48..=63) => {
+                let (a, b) = (self.fget(fs, fmt)?, self.fget(ft, fmt)?);
+                let c = funct & 15;
+                let r = (c & 4 != 0 && a < b) || (c & 2 != 0 && a == b) || (c & 1 != 0 && (a.is_nan() || b.is_nan()));
+                let bit = 1 << (fd >> 2);
+                self.fcc = if r { self.fcc | bit } else { self.fcc & !bit };
+            }
+            _ => return Err(reserved(w)),
+        }
+        Ok(())
+    }
+
+    fn flag(&self, cc: usize) -> bool {
+        self.fcc >> cc & 1 == 1
+    }
+
+    fn dget(&self, r: usize) -> Res<u64> {
+        even(r)?;
+        Ok((self.f[r + 1] as u64) << 32 | self.f[r] as u64)
+    }
+
+    fn dset(&mut self, r: usize, v: u64) -> Res<()> {
+        even(r)?;
+        self.f[r] = v as u32;
+        self.f[r + 1] = (v >> 32) as u32;
+        Ok(())
+    }
+
+    /// Reads a register as single (16), double (17) or word (20).
+    fn fget(&self, r: usize, fmt: u32) -> Res<f64> {
+        Ok(match fmt {
+            16 => f32::from_bits(self.f[r]) as f64,
+            20 => self.f[r] as i32 as f64,
+            _ => f64::from_bits(self.dget(r)?),
+        })
+    }
+
+    fn fset(&mut self, r: usize, fmt: u32, v: f64) -> Res<()> {
+        if fmt == 16 {
+            self.f[r] = (v as f32).to_bits();
+            Ok(())
+        } else {
+            self.dset(r, v.to_bits())
+        }
+    }
+
+    fn fmov(&mut self, fd: usize, fs: usize, fmt: u32) -> Res<()> {
+        if fmt == 17 {
+            let v = self.dget(fs)?;
+            self.dset(fd, v)
+        } else {
+            self.f[fd] = self.f[fs];
+            Ok(())
+        }
+    }
+
+    fn rng(&mut self, id: u32) -> &mut JavaRandom {
+        self.rngs.entry(id).or_insert_with(|| {
+            JavaRandom::new(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64)
+        })
     }
 
     fn set_hilo(&mut self, v: u64) {
@@ -246,7 +371,7 @@ impl Cpu {
     fn check(&self, a: u32, size: u32, store: bool) -> Res<()> {
         let kind = if store { "store" } else { "fetch" };
         if a % size != 0 {
-            let unit = if size == 2 { "halfword" } else { "word" };
+            let unit = ["halfword", "word", "doubleword"][(size / 4) as usize];
             return Err(format!("{kind} address not aligned on {unit} boundary 0x{a:08x}"));
         }
         // Text is readable but not writable (MARS default: no self-modifying code).
@@ -388,11 +513,29 @@ impl Cpu {
             40 => {
                 self.rngs.insert(a0, JavaRandom::new(a1 as i32 as i64));
             }
+            2 => write!(out, "{}", java_float(f32::from_bits(self.f[12]) as f64, true)).map_err(io)?,
+            3 => write!(out, "{}", java_float(f64::from_bits(self.dget(12)?), false)).map_err(io)?,
+            6 | 7 => {
+                out.flush().map_err(io)?;
+                let line = read_line(inp)?;
+                if self.regs[2] == 6 {
+                    let v: f32 = line.trim().parse().map_err(|_| "invalid float input (syscall 6)")?;
+                    self.f[0] = v.to_bits();
+                } else {
+                    let v: f64 = line.trim().parse().map_err(|_| "invalid double input (syscall 7)")?;
+                    self.dset(0, v.to_bits())?;
+                }
+            }
+            43 => self.f[0] = (self.rng(a0).next(24) as f32 / (1 << 24) as f32).to_bits(),
+            44 => {
+                let rng = self.rng(a0);
+                let v = ((rng.next(26) as i64) << 27) + rng.next(27) as i64;
+                self.dset(0, (v as f64 / (1u64 << 53) as f64).to_bits())?;
+            }
             41 | 42 => {
-                let rng = self.rngs.entry(a0).or_insert_with(|| {
-                    JavaRandom::new(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64)
-                });
-                self.regs[4] = if self.regs[2] == 41 {
+                let service = self.regs[2];
+                let rng = self.rng(a0);
+                self.regs[4] = if service == 41 {
                     rng.next(32) as u32
                 } else if (a1 as i32) > 0 {
                     rng.next_bounded(a1 as i32) as u32
@@ -408,6 +551,55 @@ impl Cpu {
 
 fn reserved(w: u32) -> String {
     format!("undefined instruction 0x{w:08x}")
+}
+
+fn even(r: usize) -> Res<()> {
+    if r % 2 == 0 { Ok(()) } else { Err(format!("$f{r} is odd; doubles need an even register")) }
+}
+
+/// Java's Float.toString / Double.toString: shortest round-trip digits, plain notation
+/// for 1e-3 <= |x| < 1e7 and `1.0E10` style otherwise.
+fn java_float(x: f64, single: bool) -> String {
+    if x.is_nan() {
+        return "NaN".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    let sci = |p: Option<usize>| match (single, p) {
+        (true, None) => format!("{:e}", x as f32),
+        (false, None) => format!("{x:e}"),
+        (true, Some(p)) => format!("{:.p$e}", x as f32),
+        (false, Some(p)) => format!("{x:.p$e}"),
+    };
+    let mut s = sci(None);
+    if !s.contains('.') {
+        // Java picks the closest two-digit decimal when one digit would do (1.4E-45, not 1.0E-45).
+        s = sci(Some(1));
+    }
+    let (mant, exp) = s.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let digits: String = mant.chars().filter(char::is_ascii_digit).collect();
+    let digits = match digits.trim_end_matches('0') {
+        "" => "0".to_string(),
+        d => d.to_string(),
+    };
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    let a = x.abs();
+    if a == 0.0 || (1e-3..1e7).contains(&a) {
+        let (int, frac) = if exp >= 0 {
+            let e = exp as usize + 1;
+            let padded = format!("{digits:0<e$}");
+            (padded[..e].to_string(), padded[e..].to_string())
+        } else {
+            ("0".to_string(), "0".repeat((-exp - 1) as usize) + &digits)
+        };
+        let frac = if frac.is_empty() { "0".to_string() } else { frac };
+        format!("{sign}{int}.{frac}")
+    } else {
+        let frac = if digits.len() > 1 { &digits[1..] } else { "0" };
+        format!("{sign}{}.{frac}E{exp}", &digits[..1])
+    }
 }
 
 fn read_line(inp: &mut impl BufRead) -> Res<String> {
@@ -450,5 +642,30 @@ mod tests {
         let mut r = super::JavaRandom::new(42);
         let got = [r.next_bounded(100), r.next_bounded(100), r.next_bounded(100), r.next(32), r.next_bounded(7), r.next_bounded(64)];
         assert_eq!(got, [30, 63, 48, 205897768, 5, 60]);
+    }
+
+    #[test]
+    fn java_float_format() {
+        let cases = [
+            (1.5, true, "1.5"),
+            (0.1, true, "0.1"),
+            (3.0, true, "3.0"),
+            (-0.0, true, "-0.0"),
+            (1e10, true, "1.0E10"),
+            (123456789.0, true, "1.2345679E8"),
+            (1e7, false, "1.0E7"),
+            (9999999.0, true, "9999999.0"),
+            (1.4e-45, true, "1.4E-45"),
+            (f64::MAX, false, "1.7976931348623157E308"),
+            (1234567.0, false, "1234567.0"),
+            (0.001, false, "0.001"),
+            (0.0001, false, "1.0E-4"),
+            (1.0 / 3.0, false, "0.3333333333333333"),
+            (100.0, false, "100.0"),
+        ];
+        // Expected strings come from JDK 25 (Float.toString / Double.toString).
+        for (x, single, want) in cases {
+            assert_eq!(super::java_float(x, single), want, "{x}");
+        }
     }
 }
