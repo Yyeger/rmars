@@ -1,0 +1,11 @@
+[package]
+name = "rmars"
+version = "0.1.0"
+edition = "2024"
+description = "MIPS assembler and runtime simulator compatible with MARS"
+license = "MIT"
+repository = "https://github.com/eduardperreca/rmars"
+keywords = ["mips", "assembler", "simulator", "mars", "education"]
+categories = ["command-line-utilities", "emulators"]
+
+[dependencies]
