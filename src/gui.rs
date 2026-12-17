@@ -64,6 +64,7 @@ pub fn run() -> eframe::Result {
             let mut fonts = egui::FontDefinitions::default();
             egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
             cc.egui_ctx.set_fonts(fonts);
+            style(&cc.egui_ctx);
             Ok(Box::new(App::default()))
         }),
     )
@@ -242,6 +243,7 @@ enum Bottom {
 enum RegTab {
     Registers,
     Coproc1,
+    Labels,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -306,6 +308,8 @@ struct App {
     label_filter: String,
     reg_edit: Option<(usize, String)>,
     shown_pc: u32,
+    scroll_text_to: Option<u32>,
+    window_title: String,
     jump_line: Option<usize>,
     error_lines: BTreeSet<usize>,
     bitmap: Bitmap,
@@ -343,6 +347,8 @@ impl Default for App {
             label_filter: String::new(),
             reg_edit: None,
             shown_pc: 0,
+            scroll_text_to: None,
+            window_title: String::new(),
             jump_line: None,
             error_lines: BTreeSet::new(),
             bitmap: Bitmap { open: false, unit: 8, width: 512, height: 256, base: DATA_BASE, texture: None },
@@ -359,27 +365,34 @@ impl Default for App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let title = format!("{} — rmars", self.title());
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
         self.shortcuts(&ctx);
         self.handle_close_and_drop(&ctx);
         self.tick(&ctx);
 
-        egui::Panel::top("toolbar").show(ui, |ui| {
+        let bar = egui::Frame::new().fill(ui.visuals().window_fill).inner_margin(egui::Margin::symmetric(10, 6));
+        egui::Panel::top("toolbar").frame(bar).show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| self.menu(ui));
-            self.toolbar(ui);
             ui.add_space(4.0);
+            self.toolbar(ui);
         });
-        egui::Panel::bottom("io").resizable(true).default_size(210.0).show(ui, |ui| self.io_panel(ui));
-        egui::Panel::right("registers").resizable(true).default_size(330.0).show(ui, |ui| self.registers(ui));
-        egui::CentralPanel::default().show(ui, |ui| {
+        let side = egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(egui::Margin::same(10));
+        egui::Panel::bottom("io").frame(side).resizable(true).default_size(200.0).show(ui, |ui| self.io_panel(ui));
+        egui::Panel::right("registers").frame(side).resizable(true).default_size(360.0).show(ui, |ui| self.sidebar(ui));
+        egui::CentralPanel::default().frame(side).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Edit, format!("{} Edit", icon::FILE_PLUS));
+                tab(ui, &mut self.tab, Tab::Edit, &format!("{} Edit", icon::PENCIL_SIMPLE));
                 let has = self.sim.is_some();
                 ui.add_enabled_ui(has, |ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Execute, format!("{} Execute", icon::CPU))
+                    tab(ui, &mut self.tab, Tab::Execute, &format!("{} Execute", icon::CPU))
                         .on_disabled_hover_text("Assemble the program first (F3)");
                 });
             });
-            ui.separator();
+            ui.add_space(6.0);
             match self.tab {
                 Tab::Edit => self.editor(ui),
                 Tab::Execute => self.execute(ui),
@@ -510,7 +523,9 @@ impl App {
         }
         if let Some(m) = msg {
             let error = m.starts_with("Error");
-            self.run_io.push_str(&format!("\n{m}\n"));
+            if !m.starts_with("Stopped") {
+                self.run_io.push_str(&format!("\n{m}\n")); // termination, as MARS prints it
+            }
             self.messages.push(Msg { text: m, line: None, error });
         }
     }
@@ -770,7 +785,14 @@ impl App {
             ui.checkbox(&mut self.start_at_main, "Start execution at label main")
                 .on_hover_text("Otherwise execution starts at the first instruction, as in MARS. Applies on the next assemble or reset.");
             ui.separator();
-            egui::widgets::global_theme_preference_buttons(ui);
+            let mut pref = ui.ctx().options(|o| o.theme_preference);
+            ui.horizontal(|ui| {
+                ui.label("Theme");
+                for (p, name) in [(egui::ThemePreference::System, "System"), (egui::ThemePreference::Light, "Light"), (egui::ThemePreference::Dark, "Dark")] {
+                    ui.selectable_value(&mut pref, p, name);
+                }
+            });
+            ui.ctx().set_theme(pref);
         });
         ui.menu_button("Tools", |ui| {
             if ui.button(format!("{} Bitmap Display", icon::MONITOR)).clicked() {
@@ -792,31 +814,45 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let big = |s: &str| RichText::new(s).size(18.0);
-            let buttons: [(&str, &str, Action); 11] = [
+            for (glyph, tip, a) in [
                 (icon::FILE_PLUS, "New file (⌘N)", Action::New),
                 (icon::FOLDER_OPEN, "Open a file (⌘O)", Action::Open),
                 (icon::FLOPPY_DISK, "Save (⌘S)", Action::Save),
-                ("|", "", Action::Save),
-                (icon::HAMMER, "Assemble the program (F3): check syntax and load it into memory", Action::Assemble),
-                (icon::PLAY, "Go (F5): run until exit, a breakpoint or input", Action::Go),
-                (icon::SKIP_FORWARD, "Step (F7): run one instruction", Action::Step),
-                (icon::SKIP_BACK, "Backstep (F8): undo the last instruction, memory included", Action::Backstep),
-                (icon::PAUSE, "Pause (F9): stop running, keep the state; Go resumes", Action::Pause),
-                (icon::STOP, "Stop (F11): end the run", Action::Stop),
-                (icon::ARROW_COUNTER_CLOCKWISE, "Reset (F12): reload memory and registers", Action::Reset),
-            ];
-            for (glyph, tip, a) in buttons {
-                if glyph == "|" {
-                    ui.separator();
-                    continue;
-                }
-                if ui.add_enabled(self.enabled(a), egui::Button::new(big(glyph))).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+            ] {
+                let b = egui::Button::new(RichText::new(glyph).size(17.0)).frame(false);
+                if ui.add_enabled(self.enabled(a), b).on_hover_text(tip).clicked() {
                     self.act(a);
                 }
             }
             ui.separator();
-            ui.label("Run speed").on_hover_text("Instructions per second while running with Go. Slow speeds let you watch the highlight move.");
+            let assemble = egui::Button::new(RichText::new(format!("{}  Assemble", icon::HAMMER)).color(Color32::WHITE).strong())
+                .fill(ACCENT);
+            if ui
+                .add_enabled(self.enabled(Action::Assemble), assemble)
+                .on_hover_text("Assemble (F3): check the syntax and load the program into memory")
+                .clicked()
+            {
+                self.act(Action::Assemble);
+            }
+            ui.add_space(6.0);
+            let controls = [
+                (icon::PLAY, "Run", "Run (F5): until exit, a breakpoint or input", Action::Go),
+                (icon::ARROW_LINE_RIGHT, "Step", "Step (F7): run one instruction", Action::Step),
+                (icon::ARROW_LINE_LEFT, "Back", "Step back (F8): undo the last instruction, memory included", Action::Backstep),
+                (icon::PAUSE, "Pause", "Pause (F9): stop running and keep the state; Run resumes", Action::Pause),
+                (icon::STOP, "Stop", "Stop (F11): end the run", Action::Stop),
+                (icon::ARROW_COUNTER_CLOCKWISE, "Reset", "Reset (F12): reload memory and registers", Action::Reset),
+            ];
+            for (glyph, label, tip, a) in controls {
+                let b = egui::Button::new(format!("{glyph} {label}"));
+                if ui.add_enabled(self.enabled(a), b).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                    self.act(a);
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new(icon::GAUGE).size(16.0))
+                .on_hover_text("Run speed: instructions per second. Slow speeds let you watch the highlight move.");
+            ui.spacing_mut().slider_width = 110.0;
             ui.add(
                 egui::Slider::new(&mut self.speed, 1.0..=MAX_SPEED)
                     .logarithmic(true)
@@ -824,25 +860,27 @@ impl App {
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let (text, color) = match &self.sim {
-                    None => ("not assembled".to_string(), ui.visuals().weak_text_color()),
+                    None => ("Not assembled".to_string(), ui.visuals().weak_text_color()),
                     Some(s) => {
-                        let st = match s.state {
-                            State::Paused if s.steps == 0 => "ready",
-                            State::Paused => "paused",
-                            State::Running => "running",
-                            State::Input => "waiting for input",
-                            State::Done => "finished",
+                        let (st, c) = match s.state {
+                            State::Paused if s.steps == 0 => ("Ready", Color32::from_rgb(90, 160, 230)),
+                            State::Paused => ("Paused", Color32::from_rgb(90, 160, 230)),
+                            State::Running => ("Running", Color32::from_rgb(70, 180, 100)),
+                            State::Input => ("Waiting for input", Color32::from_rgb(230, 160, 50)),
+                            State::Done => ("Finished", ui.visuals().weak_text_color()),
                         };
-                        let c = match s.state {
-                            State::Running => Color32::from_rgb(60, 170, 90),
-                            State::Input => Color32::from_rgb(220, 150, 40),
-                            _ => ui.visuals().text_color(),
-                        };
-                        (format!("{st} · {} steps · pc 0x{:08x}", s.steps, s.cpu.pc), c)
+                        (format!("{st}  ·  {} steps  ·  pc 0x{:08x}", s.steps, s.cpu.pc), c)
                     }
                 };
-                ui.label(RichText::new(text).color(color).monospace());
-                ui.label(RichText::new(self.title()).strong());
+                egui::Frame::new()
+                    .fill(color.gamma_multiply(0.15))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(10, 3))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(text).color(color));
+                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.0, color);
+                    });
             });
         });
     }
@@ -902,51 +940,68 @@ impl App {
             ui.label("Assemble the program first (F3).");
             return;
         }
-        egui::Panel::right("labels").resizable(true).default_size(200.0).show(ui, |ui| self.labels(ui));
-        egui::Panel::top("text_segment").resizable(true).default_size(ui.available_height() * 0.55).show(ui, |ui| {
-            ui.label(RichText::new("Text Segment").strong())
-                .on_hover_text("The assembled program. Tick Bkpt to stop there when running with Go. The highlighted row runs next.");
-            self.text_segment(ui);
+        let h = ui.available_height();
+        egui::Panel::top("text_segment")
+            .frame(egui::Frame::NONE)
+            .resizable(true)
+            .default_size(h * 0.5)
+            .show(ui, |ui| {
+                section(ui, "Text Segment", "The assembled program. Click the dot column to set a breakpoint: Run stops before that instruction. The highlighted row runs next.");
+                self.text_segment(ui);
+            });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            ui.add_space(6.0);
+            self.data_segment(ui);
         });
-        egui::CentralPanel::default().show(ui, |ui| self.data_segment(ui));
     }
 
     fn text_segment(&mut self, ui: &mut Ui) {
         let s = self.sim.as_ref().unwrap();
         let rows = ((s.prog.text_end - TEXT_BASE) / 4) as usize;
         let pc = s.cpu.pc;
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         let mut table = TableBuilder::new(ui)
             .id_salt("text")
             .striped(true)
             .resizable(true)
             .auto_shrink(false)
-            .column(Column::exact(36.0))
-            .column(Column::initial(90.0))
-            .column(Column::initial(90.0))
-            .column(Column::initial(220.0))
-            .column(Column::remainder());
-        if pc != self.shown_pc && (TEXT_BASE..s.prog.text_end).contains(&pc) {
-            table = table.scroll_to_row(((pc - TEXT_BASE) / 4) as usize, Some(Align::Center));
+            .column(Column::exact(24.0))
+            .column(Column::initial(92.0))
+            .column(Column::initial(92.0))
+            .column(Column::initial(210.0).clip(true))
+            .column(Column::remainder().clip(true));
+        let target = self.scroll_text_to.take().or((pc != self.shown_pc).then_some(pc));
+        if let Some(a) = target.filter(|a| (TEXT_BASE..s.prog.text_end).contains(a)) {
+            table = table.scroll_to_row(((a - TEXT_BASE) / 4) as usize, Some(Align::Center));
         }
         self.shown_pc = pc;
         let mut toggle = None;
         let (hex_addr, hex_val) = (self.hex_addr, self.hex_val);
         table
-            .header(20.0, |mut h| {
-                for t in ["Bkpt", "Address", "Code", "Basic", "Source"] {
+            .header(22.0, |mut h| {
+                for t in ["", "Address", "Code", "Basic", "Source"] {
                     h.col(|ui| {
-                        ui.strong(t);
+                        ui.label(RichText::new(t).small().strong());
                     });
                 }
             })
             .body(|body| {
-                body.rows(18.0, rows, |mut row| {
+                body.rows(20.0, rows, |mut row| {
                     let a = TEXT_BASE + 4 * row.index() as u32;
                     let w = s.cpu.mem.word(a);
                     row.set_selected(a == pc);
                     row.col(|ui| {
-                        let mut on = self.breakpoints.contains(&a);
-                        if ui.checkbox(&mut on, "").changed() {
+                        let on = self.breakpoints.contains(&a);
+                        let (rect, r) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::click());
+                        let c = rect.center();
+                        if on {
+                            ui.painter().circle_filled(c, 5.5, Color32::from_rgb(225, 60, 60));
+                        } else {
+                            let alpha = if r.hovered() { 1.0 } else { 0.18 };
+                            let red = Color32::from_rgb(225, 60, 60).gamma_multiply(alpha);
+                            ui.painter().circle_stroke(c, 5.0, egui::Stroke::new(1.5, red));
+                        }
+                        if r.on_hover_text(if on { "Remove breakpoint" } else { "Set breakpoint" }).clicked() {
                             toggle = Some(a);
                         }
                     });
@@ -954,7 +1009,7 @@ impl App {
                         ui.monospace(fmt_addr(a, hex_addr));
                     });
                     row.col(|ui| {
-                        ui.monospace(fmt_val(w, hex_val));
+                        ui.label(RichText::new(fmt_val(w, hex_val)).monospace().weak());
                     });
                     row.col(|ui| {
                         ui.monospace(disasm(w, a));
@@ -964,7 +1019,7 @@ impl App {
                         let first = line.is_some() && (a == TEXT_BASE || s.prog.lines.get(&(a - 4)) != line.as_ref());
                         if let (true, Some(l)) = (first, line) {
                             let text = s.source.get(l - 1).map_or("", |t| t.trim());
-                            ui.monospace(format!("{l:>4}: {text}"));
+                            ui.label(RichText::new(format!("{l:>4}  {text}")).monospace().weak());
                         }
                     });
                 });
@@ -982,8 +1037,8 @@ impl App {
             (c.regs[28], c.regs[29])
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Data Segment").strong())
-                .on_hover_text("Memory, 8 words per row. Cells written by the last step are highlighted.");
+            section(ui, "Data Segment", "Memory, 8 words per row. Words written by the last instruction are highlighted.");
+            ui.add_space(12.0);
             let bases = [
                 (".data", DATA_BASE),
                 (".extern", 0x1000_0000),
@@ -999,48 +1054,55 @@ impl App {
                     ui.selectable_value(&mut self.data_base, b, format!("{name}  (0x{b:08x})"));
                 }
             });
-            let r = ui.add(egui::TextEdit::singleline(&mut self.goto).hint_text("go to address").desired_width(110.0));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.goto)
+                    .hint_text("go to address")
+                    .desired_width(110.0)
+                    .return_key(None),
+            );
+            if enter(ui, &r) {
                 match parse_num(&self.goto) {
                     Some(a) => self.data_base = a & !31,
                     None => self.msg(format!("\"{}\" is not an address", self.goto)),
                 }
             }
-            ui.checkbox(&mut self.hex_val, "Hex values");
+            ui.checkbox(&mut self.hex_val, "Hex");
             ui.checkbox(&mut self.ascii, "ASCII");
         });
+        ui.add_space(4.0);
         let s = self.sim.as_ref().unwrap();
         let base = self.data_base;
         let rows = DATA_ROWS.min(((u32::MAX - base) / 32) as usize + 1);
         let (hex_addr, hex_val, ascii) = (self.hex_addr, self.hex_val, self.ascii);
-        let highlight = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
+        let highlight = ACCENT.gamma_multiply(0.35);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         TableBuilder::new(ui)
             .id_salt(("data", base))
             .striped(true)
             .auto_shrink(false)
-            .column(Column::exact(100.0))
-            .columns(Column::initial(96.0).at_least(60.0), 8)
-            .header(20.0, |mut h| {
+            .column(Column::exact(96.0))
+            .columns(Column::exact(88.0), 8)
+            .header(22.0, |mut h| {
                 h.col(|ui| {
-                    ui.strong("Address");
+                    ui.label(RichText::new("Address").small().strong());
                 });
                 for k in 0..8 {
                     h.col(|ui| {
-                        ui.strong(format!("+{:x}", k * 4));
+                        ui.label(RichText::new(format!("+{:x}", k * 4)).small().strong());
                     });
                 }
             })
             .body(|body| {
-                body.rows(18.0, rows, |mut row| {
+                body.rows(20.0, rows, |mut row| {
                     let a = base + 32 * row.index() as u32;
                     row.col(|ui| {
-                        ui.monospace(fmt_addr(a, hex_addr));
+                        ui.label(RichText::new(fmt_addr(a, hex_addr)).monospace().weak());
                     });
                     for k in 0..8 {
                         let wa = a + 4 * k;
                         row.col(|ui| {
                             if s.written.contains(&wa) {
-                                ui.painter().rect_filled(ui.max_rect(), 2.0, highlight);
+                                ui.painter().rect_filled(ui.max_rect().expand(1.0), 3.0, highlight);
                             }
                             let text = if ascii {
                                 (0..4).map(|b| printable(s.cpu.mem.get(wa + b))).collect()
@@ -1055,128 +1117,160 @@ impl App {
     }
 
     fn labels(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Labels").strong()).on_hover_text("Click a label to show it in the Text or Data Segment.");
-        ui.add(egui::TextEdit::singleline(&mut self.label_filter).hint_text(format!("{} filter", icon::MAGNIFYING_GLASS)));
-        let s = self.sim.as_ref().unwrap();
+        ui.add(
+            egui::TextEdit::singleline(&mut self.label_filter)
+                .hint_text(format!("{} Filter labels", icon::MAGNIFYING_GLASS))
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        let Some(s) = self.sim.as_ref() else {
+            ui.label(RichText::new("Labels appear after assembling.").weak());
+            return;
+        };
         let filter = self.label_filter.to_lowercase();
         let mut labels: Vec<(&String, &u32)> = s.prog.symbols.iter().filter(|(n, _)| n.to_lowercase().contains(&filter)).collect();
         labels.sort_by_key(|(n, a)| (**a, n.as_str()));
+        let text_end = s.prog.text_end;
         let mut go = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new("labels").striped(true).num_columns(2).show(ui, |ui| {
-                for (name, &a) in labels {
-                    if ui.link(name.as_str()).clicked() {
-                        go = Some(a);
-                    }
-                    ui.monospace(fmt_addr(a, self.hex_addr));
-                    ui.end_row();
-                }
+        TableBuilder::new(ui)
+            .id_salt("labels")
+            .striped(true)
+            .auto_shrink(false)
+            .column(Column::remainder())
+            .column(Column::exact(96.0))
+            .header(22.0, |mut h| {
+                h.col(|ui| {
+                    ui.label(RichText::new("Label").small().strong());
+                });
+                h.col(|ui| {
+                    ui.label(RichText::new("Address").small().strong());
+                });
+            })
+            .body(|body| {
+                body.rows(20.0, labels.len(), |mut row| {
+                    let (name, &a) = labels[row.index()];
+                    row.col(|ui| {
+                        if ui.link(name.as_str()).on_hover_text("Show in the Execute tab").clicked() {
+                            go = Some(a);
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.monospace(fmt_addr(a, self.hex_addr));
+                    });
+                });
             });
-        });
         if let Some(a) = go {
-            if a < s.prog.text_end && a >= TEXT_BASE {
-                self.shown_pc = u32::MAX; // forces a scroll; ponytail: scrolls to pc, not the label
-                self.msg(format!("Label at 0x{a:08x} is in the Text Segment (row {}).", (a - TEXT_BASE) / 4));
+            self.tab = Tab::Execute;
+            if (TEXT_BASE..text_end).contains(&a) {
+                self.scroll_text_to = Some(a);
             } else {
                 self.data_base = a & !31;
             }
         }
     }
 
-    // ---------------------------------------------------------- registers
+    // ---------------------------------------------------------- sidebar: registers, FPU, labels
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            tab(ui, &mut self.reg_tab, RegTab::Registers, "Registers");
+            tab(ui, &mut self.reg_tab, RegTab::Coproc1, "FPU");
+            tab(ui, &mut self.reg_tab, RegTab::Labels, "Labels");
+        });
+        ui.add_space(6.0);
+        match self.reg_tab {
+            RegTab::Labels => self.labels(ui),
+            RegTab::Registers => self.registers(ui),
+            RegTab::Coproc1 => self.fpu(ui),
+        }
+    }
 
     fn registers(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.reg_tab, RegTab::Registers, "Registers");
-            ui.selectable_value(&mut self.reg_tab, RegTab::Coproc1, "Coproc 1 (FPU)");
-        });
-        ui.separator();
         let Some(s) = &mut self.sim else {
-            ui.label("Registers appear after assembling.");
+            ui.label(RichText::new("Registers appear after assembling.").weak());
             return;
         };
         let editable = s.state != State::Running;
-        let changed_bg = Color32::from_rgb(70, 150, 90).gamma_multiply(0.45);
         let hex = self.hex_val;
-        let rows: Vec<(String, String, usize)> = match self.reg_tab {
-            RegTab::Registers => (0..REG_ROWS)
-                .map(|k| match k {
-                    0..32 => (format!("${}", REG_NAMES[k]), k.to_string(), k),
-                    32 => ("pc".into(), String::new(), k),
-                    33 => ("hi".into(), String::new(), k),
-                    _ => ("lo".into(), String::new(), k),
-                })
-                .collect(),
-            RegTab::Coproc1 => (0..32).map(|n| (format!("$f{n}"), String::new(), REG_ROWS + n)).collect(),
-        };
-        let fp = self.reg_tab == RegTab::Coproc1;
+        let changed_bg = ACCENT.gamma_multiply(0.3);
         let mut commit = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new(("regs", fp)).striped(true).num_columns(3).min_col_width(50.0).show(ui, |ui| {
-                ui.strong("Name");
-                ui.strong(if fp { "Float" } else { "Number" });
-                ui.strong(if fp { "Double" } else { "Value" });
-                ui.end_row();
-                for (name, num, k) in rows {
+        let mut start_edit = None;
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        TableBuilder::new(ui)
+            .id_salt("regs")
+            .striped(true)
+            .auto_shrink(false)
+            .column(Column::exact(54.0))
+            .column(Column::exact(100.0))
+            .column(Column::remainder().at_least(90.0))
+            .header(22.0, |mut h| {
+                for t in ["Name", "Value", "Decimal"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(t).small().strong());
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(20.0, REG_ROWS, |mut row| {
+                    let k = row.index();
                     let v = reg_value(&s.cpu, k);
-                    let label = RichText::new(&name).monospace();
-                    let r = ui.label(label);
-                    if s.changed.contains(&k) {
-                        ui.painter().rect_filled(r.rect.expand(2.0), 2.0, changed_bg);
-                    }
-                    if fp {
-                        let n = k - REG_ROWS;
-                        let single = if hex { format!("0x{v:08x}") } else { f32::from_bits(v).to_string() };
-                        ui.monospace(single);
-                        if n.is_multiple_of(2) {
-                            let d = (s.cpu.f[n + 1] as u64) << 32 | v as u64;
-                            ui.monospace(if hex { format!("0x{d:016x}") } else { f64::from_bits(d).to_string() });
-                        } else {
-                            ui.label("");
+                    let changed = s.changed.contains(&k);
+                    let paint = |ui: &mut Ui| {
+                        if changed {
+                            ui.painter().rect_filled(ui.max_rect().expand(1.0), 0.0, changed_bg);
                         }
-                    } else {
-                        ui.monospace(num);
-                        let shown = fmt_val(v, hex);
+                    };
+                    let name = match k {
+                        0..32 => format!("${}", REG_NAMES[k]),
+                        32 => "pc".into(),
+                        33 => "hi".into(),
+                        _ => "lo".into(),
+                    };
+                    row.col(|ui| {
+                        paint(ui);
+                        let r = ui.label(RichText::new(&name).monospace().color(ACCENT));
+                        if k < 32 {
+                            r.on_hover_text(format!("register {k}"));
+                        }
+                    });
+                    row.col(|ui| {
+                        paint(ui);
                         match &mut self.reg_edit {
                             Some((ek, text)) if *ek == k => {
-                                let r = ui.add(egui::TextEdit::singleline(text).desired_width(100.0).font(egui::TextStyle::Monospace));
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(text)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(96.0)
+                                        .return_key(None),
+                                );
                                 r.request_focus();
-                                if r.lost_focus() {
-                                    commit = Some((k, text.clone(), ui.input(|i| i.key_pressed(Key::Enter))));
+                                if enter(ui, &r) {
+                                    commit = Some((k, text.clone()));
+                                } else if ui.input(|i| i.key_pressed(Key::Escape)) || r.clicked_elsewhere() {
+                                    commit = Some((usize::MAX, String::new()));
                                 }
                             }
                             _ => {
-                                let r = ui.add(egui::Label::new(RichText::new(&shown).monospace()).sense(egui::Sense::click()));
-                                let r = r.on_hover_text(if editable && k != 0 {
-                                    format!("{} = {}\nDouble-click to edit", v as i32, fmt_val(v, true))
-                                } else {
-                                    format!("{} = {}", v as i32, fmt_val(v, true))
-                                });
-                                if editable && k != 0 && r.double_clicked() {
-                                    self.reg_edit = Some((k, shown));
+                                let tip = if editable && k != 0 { "Double-click to edit" } else { "" };
+                                let r = ui.add(egui::Label::new(RichText::new(fmt_val(v, hex)).monospace()).sense(egui::Sense::click()));
+                                if editable && k != 0 && r.on_hover_text(tip).double_clicked() {
+                                    start_edit = Some((k, fmt_val(v, hex)));
                                 }
                             }
                         }
-                    }
-                    ui.end_row();
-                }
-            });
-            if fp {
-                ui.add_space(8.0);
-                ui.label("Condition flags").on_hover_text("Set by c.eq/c.lt/c.le, tested by bc1t/bc1f and movt/movf.");
-                ui.horizontal(|ui| {
-                    for cc in 0..8 {
-                        let mut on = s.cpu.fcc >> cc & 1 == 1;
-                        if ui.add_enabled(editable, egui::Checkbox::new(&mut on, cc.to_string())).changed() {
-                            s.cpu.fcc ^= 1 << cc;
-                        }
-                    }
+                    });
+                    row.col(|ui| {
+                        paint(ui);
+                        ui.label(RichText::new((v as i32).to_string()).monospace().weak());
+                    });
                 });
-            }
-        });
-        if let Some((k, text, apply)) = commit {
+            });
+        if start_edit.is_some() {
+            self.reg_edit = start_edit;
+        }
+        if let Some((k, text)) = commit {
             self.reg_edit = None;
-            if apply {
+            if k != usize::MAX {
                 match parse_num(&text) {
                     Some(v) => set_reg(&mut s.cpu, k, v),
                     None => self.messages.push(Msg { text: format!("\"{text}\" is not a number"), line: None, error: true }),
@@ -1185,14 +1279,79 @@ impl App {
         }
     }
 
+    fn fpu(&mut self, ui: &mut Ui) {
+        let Some(s) = &mut self.sim else {
+            ui.label(RichText::new("Registers appear after assembling.").weak());
+            return;
+        };
+        let hex = self.hex_val;
+        let changed_bg = ACCENT.gamma_multiply(0.3);
+        let editable = s.state != State::Running;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Flags").small().strong())
+                .on_hover_text("Condition flags 0-7: set by c.eq/c.lt/c.le, tested by bc1t/bc1f and movt/movf.");
+            for cc in 0..8 {
+                let mut on = s.cpu.fcc >> cc & 1 == 1;
+                if ui.add_enabled(editable, egui::Checkbox::new(&mut on, cc.to_string())).changed() {
+                    s.cpu.fcc ^= 1 << cc;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        let cpu = &s.cpu;
+        let changed = &s.changed;
+        TableBuilder::new(ui)
+            .id_salt("fpu")
+            .striped(true)
+            .auto_shrink(false)
+            .column(Column::exact(48.0))
+            .column(Column::exact(104.0))
+            .column(Column::remainder())
+            .header(22.0, |mut h| {
+                for t in ["Name", "Float", "Double (pair)"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(t).small().strong());
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(20.0, 32, |mut row| {
+                    let n = row.index();
+                    let v = cpu.f[n];
+                    let hot = changed.contains(&(REG_ROWS + n));
+                    let paint = |ui: &mut Ui| {
+                        if hot {
+                            ui.painter().rect_filled(ui.max_rect().expand(1.0), 0.0, changed_bg);
+                        }
+                    };
+                    row.col(|ui| {
+                        paint(ui);
+                        ui.label(RichText::new(format!("$f{n}")).monospace().color(ACCENT));
+                    });
+                    row.col(|ui| {
+                        paint(ui);
+                        ui.monospace(if hex { format!("0x{v:08x}") } else { f32::from_bits(v).to_string() });
+                    });
+                    row.col(|ui| {
+                        paint(ui);
+                        if n % 2 == 0 {
+                            let d = (cpu.f[n + 1] as u64) << 32 | v as u64;
+                            ui.label(RichText::new(if hex { format!("0x{d:016x}") } else { f64::from_bits(d).to_string() }).monospace().weak());
+                        }
+                    });
+                });
+            });
+    }
+
     // ---------------------------------------------------------- messages and run i/o
 
     fn io_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.bottom, Bottom::Messages, "Messages");
-            ui.selectable_value(&mut self.bottom, Bottom::RunIo, "Run I/O");
+            tab(ui, &mut self.bottom, Bottom::Messages, &format!("{} Messages", icon::CHAT_TEXT));
+            tab(ui, &mut self.bottom, Bottom::RunIo, &format!("{} Run I/O", icon::TERMINAL_WINDOW));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(format!("{} Clear", icon::BROOM)).clicked() {
+                if ui.add(egui::Button::new(format!("{} Clear", icon::BROOM)).frame(false)).clicked() {
                     match self.bottom {
                         Bottom::Messages => self.messages.clear(),
                         Bottom::RunIo => self.run_io.clear(),
@@ -1200,24 +1359,30 @@ impl App {
                 }
             });
         });
-        ui.separator();
+        ui.add_space(6.0);
+        let well = egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::same(8));
         match self.bottom {
             Bottom::Messages => {
                 let mut jump = None;
-                egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
-                    for m in &self.messages {
-                        let mut text = RichText::new(&m.text).monospace();
-                        if m.error {
-                            text = text.color(Color32::from_rgb(230, 80, 80));
-                        }
-                        if m.line.is_some() {
-                            if ui.link(text).on_hover_text("Go to this line").clicked() {
-                                jump = m.line;
+                well.show(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+                        for m in &self.messages {
+                            let mut text = RichText::new(&m.text).monospace();
+                            if m.error {
+                                text = text.color(ui.visuals().error_fg_color);
                             }
-                        } else {
-                            ui.label(text);
+                            if m.line.is_some() {
+                                if ui.link(text).on_hover_text("Go to this line").clicked() {
+                                    jump = m.line;
+                                }
+                            } else {
+                                ui.label(text);
+                            }
                         }
-                    }
+                    });
                 });
                 if let Some(l) = jump {
                     self.tab = Tab::Edit;
@@ -1226,27 +1391,47 @@ impl App {
             }
             Bottom::RunIo => {
                 let waiting = self.state() == Some(State::Input);
-                let input_h = if self.sim.is_some() { 30.0 } else { 0.0 };
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .stick_to_bottom(true)
-                    .max_height(ui.available_height() - input_h)
-                    .show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&self.run_io).monospace()).wrap());
-                    });
-                if self.sim.is_some() {
-                    ui.horizontal(|ui| {
-                        let hint = if waiting { "The program is waiting for input: type and press Enter" } else { "Type input ahead of time and press Enter" };
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.input_line).hint_text(hint).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-                        if waiting && !r.has_focus() {
-                            r.request_focus();
-                        }
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            self.submit_input();
-                            r.request_focus();
-                        }
-                    });
-                }
+                let input_h = if self.sim.is_some() { 40.0 } else { 0.0 };
+                well.show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .stick_to_bottom(true)
+                        .max_height(ui.available_height() - input_h)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&self.run_io).monospace()).wrap());
+                        });
+                    if self.sim.is_some() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let color = if waiting { Color32::from_rgb(230, 160, 50) } else { ui.visuals().weak_text_color() };
+                            ui.label(RichText::new("›").monospace().strong().color(color));
+                            let hint = if waiting {
+                                "The program is waiting for input: type a line and press Enter"
+                            } else {
+                                "Input for the program (can be typed ahead)"
+                            };
+                            let send = ui
+                                .with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    let send = ui.button("Send").clicked();
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.input_line)
+                                            .hint_text(hint)
+                                            .desired_width(f32::INFINITY)
+                                            .font(egui::TextStyle::Monospace)
+                                            .return_key(None),
+                                    );
+                                    if waiting && !r.has_focus() && self.confirm.is_none() {
+                                        r.request_focus();
+                                    }
+                                    send || enter(ui, &r)
+                                })
+                                .inner;
+                            if send {
+                                self.submit_input();
+                            }
+                        });
+                    }
+                });
             }
         }
     }
@@ -1355,6 +1540,65 @@ impl App {
 }
 
 // ---------------------------------------------------------------- helpers
+
+const ACCENT: Color32 = Color32::from_rgb(222, 96, 58); // Mars rust
+
+fn style(ctx: &egui::Context) {
+    use egui::{FontFamily as F, TextStyle::*};
+    ctx.all_styles_mut(|s| {
+        s.text_styles = [
+            (Heading, FontId::new(18.0, F::Proportional)),
+            (Body, FontId::new(14.0, F::Proportional)),
+            (Button, FontId::new(14.0, F::Proportional)),
+            (Small, FontId::new(11.5, F::Proportional)),
+            (Monospace, FontId::new(13.0, F::Monospace)),
+        ]
+        .into();
+        s.spacing.item_spacing = vec2(8.0, 6.0);
+        s.spacing.button_padding = vec2(10.0, 5.0);
+        s.spacing.interact_size.y = 26.0;
+        let v = &mut s.visuals;
+        v.selection.bg_fill = ACCENT.gamma_multiply(0.55);
+        v.selection.stroke.color = if v.dark_mode { Color32::WHITE } else { Color32::from_rgb(60, 20, 10) };
+        v.hyperlink_color = ACCENT;
+        v.window_corner_radius = 10.into();
+        v.menu_corner_radius = 8.into();
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = 6.into();
+        }
+        if v.dark_mode {
+            v.panel_fill = Color32::from_rgb(24, 25, 28);
+            v.window_fill = Color32::from_rgb(32, 34, 38);
+            v.extreme_bg_color = Color32::from_rgb(17, 18, 20);
+            v.faint_bg_color = Color32::from_rgb(29, 31, 35);
+        }
+    });
+}
+
+/// A flat tab button: accent underline when selected.
+fn tab<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, value: T, label: &str) -> egui::Response {
+    let on = *current == value;
+    let text = if on { RichText::new(label).strong() } else { RichText::new(label).color(ui.visuals().weak_text_color()) };
+    let r = ui.add(egui::Button::new(text).frame(false));
+    if on {
+        let rect = r.rect;
+        ui.painter().hline(rect.x_range().shrink(4.0), rect.bottom() + 1.0, egui::Stroke::new(2.0, ACCENT));
+    }
+    if r.clicked() {
+        *current = value;
+    }
+    r
+}
+
+fn section(ui: &mut Ui, title: &str, hint: &str) {
+    ui.label(RichText::new(title.to_uppercase()).small().strong().color(ui.visuals().weak_text_color()))
+        .on_hover_text(hint);
+}
+
+/// Enter in a single-line field (built with `.return_key(None)` so it keeps focus).
+fn enter(ui: &Ui, r: &egui::Response) -> bool {
+    r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+}
 
 fn fmt_addr(a: u32, hex: bool) -> String {
     if hex { format!("0x{a:08x}") } else { a.to_string() }
