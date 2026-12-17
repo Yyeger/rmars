@@ -51,7 +51,7 @@ pub enum Kind {
 
 pub struct Flow {
     pub kind: Kind,
-    pub mnemonic: String,
+    pub mnemonic: &'static str,
     pub reads: Vec<Loc>,
     pub writes: Vec<Loc>,
 }
@@ -59,12 +59,34 @@ pub struct Flow {
 /// Decodes `w` with the registers of `c` as they are before it runs (memory addresses
 /// depend on them).
 pub fn flow(w: u32, c: &Cpu) -> Flow {
+    flow_named(w, mnemonic(w), c)
+}
+
+/// The mnemonic of `w` ("addiu", "c.eq.s", "nop"...).
+pub fn mnemonic(w: u32) -> &'static str {
+    // Mnemonics are a small fixed set: intern them so callers can cache by address.
+    use std::sync::Mutex;
+    static NAMES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let text = disasm(w, 0);
+    let m = text.split_whitespace().next().unwrap_or("");
+    let mut names = NAMES.lock().unwrap();
+    match names.iter().find(|n| **n == m) {
+        Some(n) => n,
+        None => {
+            let n: &'static str = Box::leak(m.to_string().into_boxed_str());
+            names.push(n);
+            n
+        }
+    }
+}
+
+/// `flow` with the mnemonic already known.
+pub fn flow_named(w: u32, mnemonic: &'static str, c: &Cpu) -> Flow {
     use Kind::*;
     use Loc::*;
-    let mnemonic = disasm(w, 0).split_whitespace().next().unwrap_or("").to_string();
     let (rs, rt, rd) = (((w >> 21) & 31) as u8, ((w >> 16) & 31) as u8, ((w >> 11) & 31) as u8);
     let ea = c.regs[rs as usize].wrapping_add(w as u16 as i16 as i32 as u32) & !3;
-    let (kind, mut reads, mut writes) = match mnemonic.as_str() {
+    let (kind, mut reads, mut writes) = match mnemonic {
         "add" | "addu" | "sub" | "subu" | "and" | "or" | "xor" | "nor" | "slt" | "sltu" | "mul" | "movz" | "movn" => {
             (Alu, vec![Reg(rs), Reg(rt)], vec![Reg(rd)])
         }

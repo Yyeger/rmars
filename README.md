@@ -23,7 +23,8 @@ Hello, MIPS!
   `.data`/heap/`$gp`/`$sp`/`.text`/MMIO or any address, hex, decimal or ASCII; words
   written by the last instruction are highlighted) and the Labels list.
 - **Datapath**: the single-cycle CPU with the path of the last instruction lit up stage
-  by stage, the values on the wires and the control signals (RegDst, ALUSrc, ...).
+  by stage (IF, ID, EX, MEM, WB), the values on the wires and the control signals on the
+  units they drive. Hover a wire for its name and value; click a stage to stop there.
 - **Trace**: the last 5000 steps and what each changed; click one to go back to it.
 - **Where a value comes from**: click a register or memory word to see the chain of
   instructions that produced it. Hovering the next instruction shows its effect with the

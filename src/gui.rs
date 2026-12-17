@@ -11,7 +11,7 @@ use rmars::asm::{self, DATA_BASE, Program, REG_NAMES, TEXT_BASE};
 use rmars::cpu::Cpu;
 use crate::datapath;
 use rmars::disasm::disasm;
-use rmars::flow::{Flow, Kind, Loc, flow, live};
+use rmars::flow::{Flow, Kind, Loc, flow_named, live, mnemonic};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -118,6 +118,8 @@ struct Sim {
     written: Vec<u32>,   // word addresses written by the last step
     /// The step that last wrote each location, for "where does this value come from".
     writer: HashMap<Loc, u64>,
+    /// Mnemonic of the word at each address, so Run does not disassemble every step.
+    names: HashMap<u32, (u32, &'static str)>,
 }
 
 impl Sim {
@@ -139,6 +141,7 @@ impl Sim {
             changed: Vec::new(),
             written: Vec::new(),
             writer: HashMap::new(),
+            names: HashMap::new(),
         }
     }
 
@@ -173,8 +176,17 @@ impl Sim {
     /// Runs one instruction; returns a message when the program stops.
     fn step(&mut self, out: &mut Vec<u8>) -> Option<String> {
         let c = &self.cpu;
-        // ponytail: decodes every step (disasm allocates), cache per address if Run gets slow
-        let fl = flow(if c.pc < self.prog.text_end { c.mem.word(c.pc) } else { 0 }, c);
+        let w = if c.pc < self.prog.text_end { c.mem.word(c.pc) } else { 0 };
+        let name = match self.names.get(&c.pc) {
+            Some(&(cw, m)) if cw == w => m,
+            _ => {
+                let m = mnemonic(w);
+                self.names.insert(c.pc, (w, m));
+                m
+            }
+        };
+        // ponytail: provenance costs ~1.7× per step (2M steps/s); pool the per-step Vecs if Run feels slow
+        let fl = flow_named(w, name, c);
         let mut snap = Snap {
             regs: c.regs,
             hi: c.hi,
@@ -277,18 +289,20 @@ impl Sim {
             Kind::Branch => Some(a.wrapping_sub(b)),
             _ => None,
         };
+        let rt = (w >> 16) as usize & 31;
         let mem = match s.kind {
             Kind::Load => wb.map(|x| x.1).or_else(|| s.wrote.first().map(|&(l, _)| loc_value(c, l))),
+            Kind::Store if s.reads.iter().any(|r| matches!(r.0, Loc::F(_))) => Some(s.f[rt]),
             Kind::Store => Some(b),
             _ => None,
         };
         let flow = Flow {
             kind: s.kind,
-            mnemonic: disasm(w, s.pc).split_whitespace().next().unwrap_or("").to_string(),
+            mnemonic: mnemonic(w),
             reads: s.reads.iter().map(|r| r.0).collect(),
             writes: s.wrote.iter().map(|r| r.0).collect(),
         };
-        Some(datapath::View { pc: s.pc, w, flow, a, b, alu, mem, wb, next: c.pc })
+        Some(datapath::View { pc: s.pc, w, flow, a, b, alu, mem, wb, next: c.pc, hi: c.hi, lo: c.lo })
     }
 }
 
@@ -420,6 +434,8 @@ struct App {
     window_title: String,
     /// Datapath animation: the step it shows and when it started.
     anim: (u64, Instant),
+    /// A stage chosen by hand (stops the animation there).
+    stage_pick: Option<usize>,
     /// Location whose history is shown in the "where from" window.
     origin: Option<Loc>,
     jump_line: Option<usize>,
@@ -462,6 +478,7 @@ impl Default for App {
             scroll_text_to: None,
             window_title: String::new(),
             anim: (0, Instant::now()),
+            stage_pick: None,
             origin: None,
             jump_line: None,
             error_lines: BTreeSet::new(),
@@ -1327,6 +1344,21 @@ impl App {
         let editable = s.state != State::Running;
         let hex = self.hex_val;
         let changed_bg = ACCENT.gamma_multiply(0.3);
+        let last = s.history.back();
+        let read: Vec<usize> = last.map_or(Vec::new(), |l| {
+            l.reads.iter().filter_map(|r| (0..REG_ROWS).find(|&k| reg_loc(k) == Some(r.0))).collect()
+        });
+        let old = |k: usize| last.and_then(|l| l.effects.iter().find(|e| Some(e.0) == reg_loc(k)).map(|e| e.1));
+        let sep = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.horizontal(|ui| {
+            let weak = ui.visuals().weak_text_color();
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 2.0, changed_bg);
+            ui.label(RichText::new("written").small().color(weak));
+            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+            ui.label(RichText::new("read by the last instruction").small().color(weak));
+        });
         let mut commit = None;
         let mut start_edit = None;
         let mut open_origin = None;
@@ -1336,10 +1368,11 @@ impl App {
             .striped(true)
             .auto_shrink(false)
             .column(Column::exact(54.0))
+            .column(Column::exact(26.0))
             .column(Column::exact(100.0))
-            .column(Column::remainder().at_least(90.0))
+            .column(Column::remainder().at_least(80.0))
             .header(22.0, |mut h| {
-                for t in ["Name", "Value", "Decimal"] {
+                for t in ["Name", "Nr", "Value", "Decimal"] {
                     h.col(|ui| {
                         ui.label(RichText::new(t).small().strong());
                     });
@@ -1350,9 +1383,19 @@ impl App {
                     let k = row.index();
                     let v = reg_value(&s.cpu, k);
                     let changed = s.changed.contains(&k);
+                    let was_read = read.contains(&k);
+                    let group_start = [1, 2, 4, 8, 16, 24, 26, 28, 32].contains(&k);
                     let paint = |ui: &mut Ui| {
+                        let r = ui.max_rect().expand(1.0);
                         if changed {
-                            ui.painter().rect_filled(ui.max_rect().expand(1.0), 0.0, changed_bg);
+                            ui.painter().rect_filled(r, 0.0, changed_bg);
+                        } else if was_read {
+                            let accent = egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.8));
+                            ui.painter().hline(r.x_range(), r.top() + 1.0, accent);
+                            ui.painter().hline(r.x_range(), r.bottom() - 1.0, accent);
+                        }
+                        if group_start {
+                            ui.painter().hline(r.x_range(), r.top(), sep);
                         }
                     };
                     let name = match k {
@@ -1383,6 +1426,12 @@ impl App {
                     });
                     row.col(|ui| {
                         paint(ui);
+                        if k < 32 {
+                            ui.label(RichText::new(k.to_string()).small().weak());
+                        }
+                    });
+                    row.col(|ui| {
+                        paint(ui);
                         match &mut self.reg_edit {
                             Some((ek, text)) if *ek == k => {
                                 let r = ui.add(
@@ -1401,6 +1450,9 @@ impl App {
                             _ => {
                                 let loc = reg_loc(k);
                                 let mut tip = loc.map_or(String::new(), |l| origin_line(s, l));
+                                if let Some(o) = old(k).filter(|_| changed) {
+                                    tip = format!("Was {} before the last instruction\n{tip}", fmt_val(o, hex));
+                                }
                                 if editable && k != 0 {
                                     tip += "\nClick: where it comes from · double-click: edit";
                                 }
@@ -1610,12 +1662,21 @@ impl App {
         let view = s.datapath_view();
         if self.anim.0 != s.steps {
             self.anim = (s.steps, Instant::now());
+            self.stage_pick = None;
         }
         let fast = s.state == State::Running && self.speed > 4.0;
-        let progress = if fast { 5.0 } else { (self.anim.1.elapsed().as_secs_f32() / STAGE_SECS).min(5.0) };
-        if progress < 5.0 {
+        let progress = match self.stage_pick {
+            _ if fast => 5.0,
+            Some(k) => k as f32 + 1.0,
+            None => (self.anim.1.elapsed().as_secs_f32() / STAGE_SECS).min(5.0),
+        };
+        if progress < 5.0 && self.stage_pick.is_none() {
             ui.ctx().request_repaint();
         }
+        // The stage being shown: the one picked, the one playing, or none once it has played.
+        let current = self.stage_pick.or((progress < 5.0).then_some(progress.floor() as usize));
+        let shown = current.unwrap_or(4);
+        let mut pick = None;
         let mut replay = false;
         ui.horizontal(|ui| {
             match &view {
@@ -1632,25 +1693,40 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                replay = ui
-                    .add_enabled(view.is_some(), egui::Button::new(format!("{} Replay", icon::ARROW_COUNTER_CLOCKWISE)))
-                    .on_hover_text("Play the last step again")
-                    .clicked();
-                for (k, name) in datapath::STAGES.iter().enumerate().rev() {
-                    let on = view.is_some() && progress >= k as f32 && (progress < (k + 1) as f32 || progress >= 5.0);
-                    let color = if on && progress < 5.0 { ACCENT } else { ui.visuals().weak_text_color() };
-                    ui.label(RichText::new(*name).small().color(color));
-                }
+                ui.add_enabled_ui(view.is_some(), |ui| {
+                    replay = ui
+                        .button(format!("{} Replay", icon::ARROW_COUNTER_CLOCKWISE))
+                        .on_hover_text("Play the last step again")
+                        .clicked();
+                    if ui.button(icon::CARET_RIGHT).on_hover_text("Next stage").clicked() {
+                        pick = Some((shown + 1).min(4));
+                    }
+                    for (k, name) in datapath::STAGES.iter().enumerate().rev() {
+                        let on = current == Some(k);
+                        let text = RichText::new(name.split_whitespace().next().unwrap()).small().strong();
+                        if ui
+                            .add(egui::Button::new(if on { text.color(ACCENT) } else { text }).selected(on))
+                            .on_hover_text(format!("Show the instruction up to {}", name.split_whitespace().nth(1).unwrap()))
+                            .clicked()
+                        {
+                            pick = Some(k);
+                        }
+                    }
+                    if ui.button(icon::CARET_LEFT).on_hover_text("Previous stage").clicked() {
+                        pick = Some(shown.saturating_sub(1));
+                    }
+                });
             });
         });
         if replay {
             self.anim.1 = Instant::now();
+            self.stage_pick = None;
+        }
+        if pick.is_some() {
+            self.stage_pick = pick;
         }
         ui.add_space(4.0);
-        let signals_h = 34.0;
-        let size = vec2(ui.available_width(), ui.available_height() - signals_h);
-        ui.allocate_ui(size, |ui| datapath::draw(ui, view.as_ref(), progress));
-        datapath::signals_row(ui, view.as_ref());
+        datapath::draw(ui, view.as_ref(), progress, current);
     }
 
     fn trace(&mut self, ui: &mut Ui) {
@@ -2089,7 +2165,7 @@ const OVERVIEW: &[(&str, &str)] = &[
     ),
     (
         "Datapath tab",
-        "The single-cycle CPU, with the path of the last executed instruction lit up stage by stage (fetch, decode, execute, memory, write back) and the values on the wires. The row below shows the control signals. Hover a unit for what it does; Replay plays the step again.",
+        "The single-cycle CPU, with the path of the last executed instruction lit up stage by stage (IF fetch, ID decode, EX execute, MEM memory, WB write back) and the values on the wires. The control signals are drawn on the units they drive. Hover a wire or a unit for what it is; click a stage (or use the arrows) to stop there; Replay plays the step again. In the Registers panel, the registers the instruction read are outlined and the one it wrote is filled.",
     ),
     (
         "Trace and where a value comes from",
@@ -2291,3 +2367,106 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("⌘N / ⌘O", "New file / Open file (Ctrl on Windows and Linux)"),
     ("⌘S / ⇧⌘S", "Save / Save As"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs one instruction of each kind and checks, for every step, the mnemonic, the wires
+    /// that must and must not light up, the values on some wires and the control signals.
+    #[test]
+    fn datapath_routes_values_provenance_and_back() {
+        let src = "
+                .data
+        x:      .word 7
+                .text
+                li   $t0, 5
+                li   $t1, 3
+                add  $t2, $t0, $t1
+                ori  $t3, $zero, 0xffff
+                sll  $t4, $t1, 2
+                la   $s0, x
+                lw   $t5, 0($s0)
+                sw   $t2, 4($s0)
+                beq  $t0, $t1, end
+                bne  $t0, $t1, skip
+                nop
+        skip:   mult $t0, $t1
+                mflo $t6
+                jal  f
+                mtc1 $t0, $f0
+                cvt.s.w $f0, $f0
+                swc1 $f0, 8($s0)
+                lwc1 $f2, 8($s0)
+                li   $v0, 5
+                syscall
+                j    end
+        f:      jr   $ra
+        end:    nop
+        ";
+        let mut s = Sim::new(asm::assemble(src, "t").unwrap(), src, false);
+        s.input = Cursor::new(b"42\n".to_vec());
+        type Case = (&'static str, &'static [&'static str], &'static [&'static str], &'static [(&'static str, &'static str)], &'static str);
+        let cases: &[Case] = &[
+            ("addiu", &["rs", "imm", "ext_mux", "alusrc_alu", "rt_dst", "alu_wb", "wb", "regdst_wr"], &["rd", "d2", "alu_dm", "dm_wb"], &[("wb", "5"), ("regdst_wr", "$t0"), ("alusrc_alu", "5")], "0 1 0 1 0 0 0 0 00"),
+            ("addiu", &[], &[], &[("wb", "3")], ""),
+            ("add", &["rs", "rt", "d1", "d2", "rd", "alu_wb", "wb"], &["imm", "ext_mux", "alu_dm"], &[("d1", "5"), ("d2", "3"), ("alu_wb", "8"), ("regdst_wr", "$t2")], "1 0 0 1 0 0 0 0 10"),
+            ("ori", &["imm", "ext_mux"], &["rd"], &[("imm", "0xffff"), ("alusrc_alu", "0xffff"), ("wb", "65535")], "0 1 0 1 0 0 0 0 11"),
+            ("sll", &["shamt", "rt", "d2", "rd"], &["rs", "d1", "imm"], &[("shamt", "2"), ("wb", "12")], "1 0 0 1 0 0 0 0 10"),
+            ("lui", &["imm", "rt_dst"], &["rs", "d1"], &[("imm", "0x1001"), ("wb", "0x10010000")], ""),
+            ("ori", &[], &[], &[("wb", "0x10010000")], ""),
+            ("lw", &["alu_dm", "dm_wb", "wb", "rt_dst"], &["d2_dm", "alu_wb", "rd"], &[("alu_dm", "0x10010000"), ("dm_wb", "7"), ("wb", "7")], "0 1 1 1 1 0 0 0 00"),
+            ("sw", &["alu_dm", "d2_dm", "rt", "d2"], &["wb", "dm_wb", "regdst_wr", "alu_wb"], &[("d2_dm", "8"), ("alu_dm", "0x10010004")], "X 1 X 0 0 1 0 0 00"),
+            ("beq", &["zero", "badd", "rt", "d2", "ext_sh", "sh_badd"], &["taken", "wb", "alu_dm"], &[("zero", "not taken"), ("next", "0x00400028")], "X 0 X 0 0 0 1 0 01"),
+            ("bne", &["taken", "badd"], &["wb"], &[("zero", "taken"), ("next", "0x00400030")], ""),
+            ("mult", &["hilo", "d1", "d2"], &["wb", "alu_wb"], &[("hilo", "hi 0 · lo 15")], "X 0 X 0 0 0 0 0 10"),
+            ("mflo", &["hilo_wb", "wb", "rd"], &["hilo", "alu_wb"], &[("wb", "15"), ("regdst_wr", "$t6")], "1 X HI/LO 1 0 0 0 0 XX"),
+            ("jal", &["target", "pc4_wb", "wb", "regdst_wr"], &["rs", "alu_wb"], &[("regdst_wr", "$ra"), ("wb", "0x0040003c")], "$ra X PC+4 1 0 0 0 1 XX"),
+            ("jr", &["jr", "rs", "d1"], &["wb", "target"], &[("next", "0x0040003c")], "X X X 0 0 0 0 1 XX"),
+            ("mtc1", &["rf_cop", "cop"], &["wb", "alu_wb"], &[], ""),
+            ("cvt.s.w", &["cop"], &["rf_cop", "rs", "d1", "wb"], &[], ""),
+            ("swc1", &["cop_dm", "alu_dm"], &["d2_dm", "d2", "wb"], &[("cop_dm", "0x40a00000"), ("alu_dm", "0x10010008")], ""),
+            ("lwc1", &["dm_cop", "alu_dm"], &["dm_wb", "wb"], &[("dm_cop", "0x40a00000")], ""),
+            ("addiu", &[], &[], &[("wb", "5")], ""),
+            ("syscall", &["rf_os", "os_wb"], &["wb", "alu_wb"], &[("os_wb", "42")], ""),
+            ("j", &["target"], &["pc4_wb", "wb", "rs"], &[], "X X X 0 0 0 0 1 XX"),
+            ("nop", &[], &["rs", "rt", "wb", "alu_wb"], &[], ""),
+        ];
+        let mut out = Vec::new();
+        for (k, (m, lit, unlit, values, sig)) in cases.iter().enumerate() {
+            s.step(&mut out);
+            let v = s.datapath_view().unwrap();
+            let r = datapath::route(&v);
+            let at = format!("step {} ({m})", k + 1);
+            assert_eq!(v.flow.mnemonic, *m, "{at}");
+            for w in *lit {
+                assert!(r.contains(w), "{at}: {w} should be lit, lit = {r:?}");
+            }
+            for w in *unlit {
+                assert!(!r.contains(w), "{at}: {w} should not be lit");
+            }
+            for (w, want) in *values {
+                assert_eq!(datapath::value(w, &v).as_deref(), Some(*want), "{at}: value on {w}");
+            }
+            if !sig.is_empty() {
+                assert_eq!(rmars::flow::signals(&v.flow).join(" "), *sig, "{at}: signals");
+            }
+        }
+        // Provenance: $t2 comes from the add (step 3), which read $t0 and $t1 from steps 1 and 2.
+        assert_eq!(s.writer.get(&Loc::Reg(10)), Some(&3));
+        assert_eq!(s.snap(3).unwrap().reads, vec![(Loc::Reg(8), Some(1)), (Loc::Reg(9), Some(2))]);
+        assert_eq!(s.snap(8).unwrap().reads[1], (Loc::Mem(0x1001_0000), None));
+        assert_eq!(s.writer.get(&Loc::Mem(0x1001_0004)), Some(&9));
+        assert!(s.snap(9).unwrap().effects.contains(&(Loc::Mem(0x1001_0004), 0, 8)));
+        assert_eq!(s.writer.get(&Loc::Reg(2)), Some(&21));
+        // Back all the way restores registers, memory and the provenance map.
+        while !s.history.is_empty() {
+            s.backstep();
+        }
+        assert_eq!(s.steps, 0);
+        assert!(s.writer.is_empty());
+        assert_eq!(s.cpu.regs[10], 0);
+        assert_eq!(s.cpu.mem.word(0x1001_0004), 0);
+        assert!(s.datapath_view().is_none());
+    }
+}
