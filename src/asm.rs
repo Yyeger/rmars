@@ -200,13 +200,12 @@ fn reg_name(name: &str) -> Option<Tok> {
 // ---------------------------------------------------------------- parsing
 
 fn parse(mut t: Vec<Tok>, eqv: &mut HashMap<String, Vec<Tok>>) -> Res<(Vec<String>, Kind)> {
-    if let Some(Tok::Ident(d)) = t.first() {
-        if d == ".eqv" {
+    if let Some(Tok::Ident(d)) = t.first()
+        && d == ".eqv" {
             let Some(Tok::Ident(name)) = t.get(1) else { return Err(".eqv needs a name".into()) };
             eqv.insert(name.clone(), t[2..].to_vec());
             return Ok((vec![], Kind::Empty));
         }
-    }
     if !eqv.is_empty() {
         t = t
             .into_iter()
@@ -621,12 +620,11 @@ impl Asm {
         }
         let hilo = [("mult", 24), ("multu", 25), ("div", 26), ("divu", 27)];
         let madd = [("madd", 0), ("maddu", 1), ("msub", 4), ("msubu", 5)];
-        if ops.len() == 2 {
-            if let Some(&(_, f)) = hilo.iter().find(|x| x.0 == m) {
+        if ops.len() == 2
+            && let Some(&(_, f)) = hilo.iter().find(|x| x.0 == m) {
                 w.push(r(0, reg(0)?, reg(1)?, 0, 0, f));
                 return Ok(());
             }
-        }
         if let Some(&(_, f)) = madd.iter().find(|x| x.0 == m) {
             arity(2)?;
             w.push(r(28, reg(0)?, reg(1)?, 0, 0, f));
@@ -849,12 +847,11 @@ impl Asm {
     /// `rd = rs <op> e`: one I-type word when the constant fits, else `li $at` plus the R-type form.
     fn alu_imm(&self, o: &mut Out, rd: u32, rs: u32, funct: u32, iop: Option<(u32, bool)>, e: &Expr) -> Res<()> {
         let v = self.val(e)?;
-        if let (Some((op, signed)), None) = (iop, &e.sym) {
-            if (signed && fits_i16(v)) || (!signed && (0..=0xffff).contains(&v)) {
+        if let (Some((op, signed)), None) = (iop, &e.sym)
+            && ((signed && fits_i16(v)) || (!signed && (0..=0xffff).contains(&v))) {
                 o.w.push(i(op, rs, rd, v as u32));
                 return Ok(());
             }
-        }
         self.li(o, AT, e)?;
         o.w.push(r(0, rs, AT, rd, 0, funct));
         Ok(())

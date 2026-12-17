@@ -5,12 +5,32 @@ A MIPS32 assembler and simulator written in Rust, compatible with
 by Pete Sanderson and Kenneth Vollmar, Missouri State University).
 
 The goal is to run the `.asm` files written for MARS in computer architecture courses
-unchanged, with the same output, from a single binary with no JVM and no dependencies.
+unchanged, with the same output, from a single native binary with no JVM.
+
+Run `rmars` with no arguments for the desktop IDE, or give it a file to run it in the terminal:
 
 ```console
 $ rmars hello.asm
 Hello, MIPS!
 ```
+
+## The IDE
+
+- **Edit**: code editor with line numbers and syntax colours. Assembly errors are listed
+  under Messages; click one to jump to its line. Files can be dropped on the window.
+- **Execute**: the Text Segment (breakpoints, address, machine code, real instruction,
+  source line; the next instruction is highlighted), the Data Segment (8 words per row,
+  `.data`/heap/`$gp`/`$sp`/`.text`/MMIO or any address, hex, decimal or ASCII; words
+  written by the last instruction are highlighted) and the Labels list.
+- **Registers** and **Coproc 1**: changed registers are highlighted; double-click a value
+  to edit it. Doubles are shown for each even/odd pair, with the eight condition flags.
+- **Run controls**: Assemble (F3), Go (F5), Step (F7), Backstep (F8, undoes memory writes
+  too, up to 5000 steps), Pause (F9), Stop (F11), Reset (F12), run speed slider.
+- **Run I/O**: program output and keyboard input. When the program reads, it waits for a
+  line; input can also be typed ahead.
+- **Tools > Bitmap Display**: draws memory as pixels (0x00RRGGBB per word).
+- **Help**: how each panel works, plus searchable references for every instruction,
+  pseudo-instruction, directive, syscall and shortcut.
 
 ## Install
 
@@ -18,10 +38,13 @@ Hello, MIPS!
 cargo install --git https://github.com/eduardperreca/rmars
 ```
 
+For a terminal-only build with no GUI dependencies, add `--no-default-features`.
+
 ## Usage
 
 ```
-rmars [--dump] [--regs] [--steps N] <file.asm>
+rmars                        open the IDE
+rmars [options] <file.asm>   assemble and run in the terminal
 
   --dump      assemble only; print the text segment as hex words
   --regs      print the registers when the program ends
@@ -61,7 +84,8 @@ an assembly error.
 ## Not yet
 
 Exception handlers (`.ktext`, coprocessor 0), `.macro`,
-`.include`, memory-mapped I/O, and the graphical interface.
+`.include`, the keyboard and display MMIO tool, multiple editor tabs, and editing memory
+cells in the Data Segment.
 
 ## License
 

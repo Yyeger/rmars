@@ -43,7 +43,10 @@ pub struct Cpu {
     pub fcc: u8,
     pub mem: Memory,
     text_end: u32,
-    heap: u32,
+    pub heap: u32,
+    /// When set, every byte overwritten by a store is logged as (address, old value): the GUI
+    /// uses it to undo a step and to highlight written memory.
+    pub journal: Option<Vec<(u32, u8)>>,
     files: HashMap<u32, File>,
     rngs: HashMap<u32, JavaRandom>,
 }
@@ -71,6 +74,7 @@ impl Cpu {
             mem,
             text_end,
             heap: HEAP_BASE,
+            journal: None,
             files: HashMap::new(),
             rngs: HashMap::new(),
         }
@@ -370,7 +374,7 @@ impl Cpu {
 
     fn check(&self, a: u32, size: u32, store: bool) -> Res<()> {
         let kind = if store { "store" } else { "fetch" };
-        if a % size != 0 {
+        if !a.is_multiple_of(size) {
             let unit = ["halfword", "word", "doubleword"][(size / 4) as usize];
             return Err(format!("{kind} address not aligned on {unit} boundary 0x{a:08x}"));
         }
@@ -389,6 +393,9 @@ impl Cpu {
     pub fn store(&mut self, a: u32, size: u32, v: u32) -> Res<()> {
         self.check(a, size, true)?;
         for k in 0..size {
+            if let Some(j) = &mut self.journal {
+                j.push((a + k, self.mem.get(a + k)));
+            }
             self.mem.set(a + k, (v >> (8 * k)) as u8);
         }
         Ok(())
@@ -554,7 +561,7 @@ fn reserved(w: u32) -> String {
 }
 
 fn even(r: usize) -> Res<()> {
-    if r % 2 == 0 { Ok(()) } else { Err(format!("$f{r} is odd; doubles need an even register")) }
+    if r.is_multiple_of(2) { Ok(()) } else { Err(format!("$f{r} is odd; doubles need an even register")) }
 }
 
 /// Java's Float.toString / Double.toString: shortest round-trip digits, plain notation

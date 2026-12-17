@@ -1,0 +1,1673 @@
+//! Desktop IDE in the spirit of MARS: editor, assembler, step/backstep execution, breakpoints,
+//! register and memory views, Run I/O and a bitmap display.
+
+use eframe::egui::{
+    self, Align, Color32, FontId, Key, KeyboardShortcut, Modifiers, RichText, TextFormat, Ui, text::LayoutJob,
+    vec2,
+};
+use egui_extras::{Column, TableBuilder};
+use egui_phosphor::regular as icon;
+use rmars::asm::{self, DATA_BASE, Program, REG_NAMES, TEXT_BASE};
+use rmars::cpu::Cpu;
+use rmars::disasm::disasm;
+use std::collections::{BTreeSet, VecDeque};
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const HELLO: &str = "# Welcome to rmars. Press F3 to assemble, then F5 to run or F7 to step.
+# Help > Help explains every panel, instruction and syscall.
+
+        .data
+greet:  .asciiz \"Hello, MIPS! What is your name? \"
+hi:     .asciiz \"Nice to meet you, \"
+name:   .space 32
+
+        .text
+main:   li   $v0, 4          # print string
+        la   $a0, greet
+        syscall
+
+        li   $v0, 8          # read string into name
+        la   $a0, name
+        li   $a1, 32
+        syscall
+
+        li   $v0, 4
+        la   $a0, hi
+        syscall
+        la   $a0, name
+        syscall
+
+        li   $v0, 10         # exit
+        syscall
+";
+
+const MAX_SPEED: f64 = 1000.0; // slider value meaning "as fast as possible"
+const HISTORY: usize = 5000; // steps that can be undone
+const RUN_IO_LIMIT: usize = 256 * 1024; // ponytail: trims old output, a ring buffer of lines if it matters
+const DATA_ROWS: usize = 4096; // 8 words per row: 128 KiB of memory from the chosen base
+
+pub fn run() -> eframe::Result {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("rmars")
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([800.0, 500.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "rmars",
+        opts,
+        Box::new(|cc| {
+            let mut fonts = egui::FontDefinitions::default();
+            egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+            cc.egui_ctx.set_fonts(fonts);
+            Ok(Box::new(App::default()))
+        }),
+    )
+}
+
+// ---------------------------------------------------------------- simulation state
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Paused,
+    Running,
+    /// A read syscall is next and the input buffer has no line for it.
+    Input,
+    Done,
+}
+
+/// Everything a step can change except memory, which is restored from `writes`.
+struct Snap {
+    regs: [u32; 32],
+    hi: u32,
+    lo: u32,
+    pc: u32,
+    f: [u32; 32],
+    fcc: u8,
+    heap: u32,
+    writes: Vec<(u32, u8)>,
+}
+
+struct Sim {
+    cpu: Cpu,
+    prog: Program,
+    source: Vec<String>,
+    input: Cursor<Vec<u8>>,
+    history: VecDeque<Snap>,
+    state: State,
+    /// Go after the pending input arrives (otherwise just one step).
+    resume: bool,
+    /// Go was just pressed: do not stop on the breakpoint we are sitting on.
+    leaving_breakpoint: bool,
+    steps: u64,
+    changed: Vec<usize>, // register indices changed by the last step (see `reg_value`)
+    written: Vec<u32>,   // word addresses written by the last step
+}
+
+impl Sim {
+    fn new(prog: Program, source: &str, start_at_main: bool) -> Self {
+        let mut cpu = Cpu::new(prog.mem.clone(), prog.text_end);
+        if start_at_main && let Some(&main) = prog.symbols.get("main") {
+            cpu.pc = main;
+        }
+        Sim {
+            cpu,
+            prog,
+            source: source.lines().map(str::to_string).collect(),
+            input: Cursor::new(Vec::new()),
+            history: VecDeque::new(),
+            state: State::Paused,
+            resume: false,
+            leaving_breakpoint: false,
+            steps: 0,
+            changed: Vec::new(),
+            written: Vec::new(),
+        }
+    }
+
+    fn needs_input(&self) -> bool {
+        let pc = self.cpu.pc;
+        if pc >= self.prog.text_end || self.cpu.mem.word(pc) != 12 {
+            return false;
+        }
+        let pending = &self.input.get_ref()[self.input.position() as usize..];
+        match self.cpu.regs[2] {
+            5..=8 => !pending.contains(&b'\n'),
+            12 => pending.is_empty(),
+            14 => self.cpu.regs[4] == 0 && pending.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn regs_snapshot(&self) -> Vec<u32> {
+        (0..REG_ROWS + 32).map(|k| reg_value(&self.cpu, k)).collect()
+    }
+
+    /// Runs one instruction; returns a message when the program stops.
+    fn step(&mut self, out: &mut Vec<u8>) -> Option<String> {
+        let c = &self.cpu;
+        let mut snap = Snap {
+            regs: c.regs,
+            hi: c.hi,
+            lo: c.lo,
+            pc: c.pc,
+            f: c.f,
+            fcc: c.fcc,
+            heap: c.heap,
+            writes: Vec::new(),
+        };
+        let before = self.regs_snapshot();
+        let dropped_off = c.pc == self.prog.text_end;
+        self.cpu.journal = Some(Vec::new());
+        let r = self.cpu.step(&mut self.input, out);
+        snap.writes = self.cpu.journal.take().unwrap_or_default();
+        self.written = snap.writes.iter().map(|w| w.0 & !3).collect();
+        self.history.push_back(snap);
+        if self.history.len() > HISTORY {
+            self.history.pop_front();
+        }
+        self.steps += 1;
+        let after = self.regs_snapshot();
+        self.changed = (0..after.len()).filter(|&k| before[k] != after[k] && k != PC).collect();
+        let msg = match r {
+            Ok(None) => return None,
+            Ok(Some(_)) if dropped_off => "-- program is finished running (dropped off bottom) --".to_string(),
+            Ok(Some(0)) => "-- program is finished running --".to_string(),
+            Ok(Some(code)) => format!("-- program is finished running (exit code {code}) --"),
+            Err(f) => {
+                let line = self.prog.lines.get(&f.pc).map_or(String::new(), |l| format!(" line {l}"));
+                format!("Error{line}: Runtime exception at 0x{:08x}: {}", f.pc, f.msg)
+            }
+        };
+        self.state = State::Done;
+        Some(msg)
+    }
+
+    fn backstep(&mut self) {
+        let Some(s) = self.history.pop_back() else { return };
+        let c = &mut self.cpu;
+        (c.regs, c.hi, c.lo, c.pc, c.f, c.fcc, c.heap) = (s.regs, s.hi, s.lo, s.pc, s.f, s.fcc, s.heap);
+        for &(a, b) in s.writes.iter().rev() {
+            c.mem.set(a, b);
+        }
+        self.steps -= 1;
+        self.state = State::Paused;
+        self.changed.clear();
+        self.written = s.writes.iter().map(|w| w.0 & !3).collect();
+    }
+}
+
+/// Register table rows: 32 general registers, then pc, hi, lo; FP registers follow at 35.
+const REG_ROWS: usize = 35;
+const PC: usize = 32;
+
+fn reg_value(c: &Cpu, k: usize) -> u32 {
+    match k {
+        0..32 => c.regs[k],
+        32 => c.pc,
+        33 => c.hi,
+        34 => c.lo,
+        _ => c.f[k - REG_ROWS],
+    }
+}
+
+fn set_reg(c: &mut Cpu, k: usize, v: u32) {
+    match k {
+        0 => {}
+        1..32 => c.regs[k] = v,
+        32 => c.pc = v,
+        33 => c.hi = v,
+        34 => c.lo = v,
+        _ => c.f[k - REG_ROWS] = v,
+    }
+}
+
+// ---------------------------------------------------------------- app state
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Edit,
+    Execute,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Bottom {
+    Messages,
+    RunIo,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum RegTab {
+    Registers,
+    Coproc1,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Assemble,
+    Go,
+    Step,
+    Backstep,
+    Pause,
+    Stop,
+    Reset,
+}
+
+/// What to do once the user has decided about unsaved changes.
+#[derive(Clone)]
+enum Pending {
+    New,
+    Open(Option<PathBuf>),
+    Quit,
+}
+
+struct Msg {
+    text: String,
+    line: Option<usize>,
+    error: bool,
+}
+
+struct Bitmap {
+    open: bool,
+    unit: u32,
+    width: u32,
+    height: u32,
+    base: u32,
+    texture: Option<egui::TextureHandle>,
+}
+
+struct App {
+    path: Option<PathBuf>,
+    source: String,
+    dirty: bool,
+    tab: Tab,
+    bottom: Bottom,
+    reg_tab: RegTab,
+    messages: Vec<Msg>,
+    run_io: String,
+    input_line: String,
+    sim: Option<Sim>,
+    breakpoints: BTreeSet<u32>,
+    speed: f64,
+    budget: f64,
+    last_tick: Instant,
+    hex_addr: bool,
+    hex_val: bool,
+    ascii: bool,
+    start_at_main: bool,
+    data_base: u32,
+    goto: String,
+    label_filter: String,
+    reg_edit: Option<(usize, String)>,
+    shown_pc: u32,
+    jump_line: Option<usize>,
+    error_lines: BTreeSet<usize>,
+    bitmap: Bitmap,
+    help: bool,
+    help_tab: usize,
+    help_filter: String,
+    about: bool,
+    confirm: Option<Pending>,
+    allow_close: bool,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        App {
+            path: None,
+            source: HELLO.to_string(),
+            dirty: false,
+            tab: Tab::Edit,
+            bottom: Bottom::Messages,
+            reg_tab: RegTab::Registers,
+            messages: vec![Msg { text: "Ready. Press F3 to assemble.".into(), line: None, error: false }],
+            run_io: String::new(),
+            input_line: String::new(),
+            sim: None,
+            breakpoints: BTreeSet::new(),
+            speed: MAX_SPEED,
+            budget: 0.0,
+            last_tick: Instant::now(),
+            hex_addr: true,
+            hex_val: true,
+            ascii: false,
+            start_at_main: false,
+            data_base: DATA_BASE,
+            goto: String::new(),
+            label_filter: String::new(),
+            reg_edit: None,
+            shown_pc: 0,
+            jump_line: None,
+            error_lines: BTreeSet::new(),
+            bitmap: Bitmap { open: false, unit: 8, width: 512, height: 256, base: DATA_BASE, texture: None },
+            help: false,
+            help_tab: 0,
+            help_filter: String::new(),
+            about: false,
+            confirm: None,
+            allow_close: false,
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.shortcuts(&ctx);
+        self.handle_close_and_drop(&ctx);
+        self.tick(&ctx);
+
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| self.menu(ui));
+            self.toolbar(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("io").resizable(true).default_size(210.0).show(ui, |ui| self.io_panel(ui));
+        egui::Panel::right("registers").resizable(true).default_size(330.0).show(ui, |ui| self.registers(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Edit, format!("{} Edit", icon::FILE_PLUS));
+                let has = self.sim.is_some();
+                ui.add_enabled_ui(has, |ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Execute, format!("{} Execute", icon::CPU))
+                        .on_disabled_hover_text("Assemble the program first (F3)");
+                });
+            });
+            ui.separator();
+            match self.tab {
+                Tab::Edit => self.editor(ui),
+                Tab::Execute => self.execute(ui),
+            }
+        });
+
+        self.bitmap_window(&ctx);
+        self.help_window(&ctx);
+        self.about_window(&ctx);
+        self.confirm_dialog(&ctx);
+    }
+}
+
+impl App {
+    fn title(&self) -> String {
+        let name = self.path.as_ref().and_then(|p| p.file_name()).map_or("untitled.asm".into(), |n| n.to_string_lossy().into_owned());
+        format!("{name}{}", if self.dirty { " •" } else { "" })
+    }
+
+    fn state(&self) -> Option<State> {
+        self.sim.as_ref().map(|s| s.state)
+    }
+
+    fn enabled(&self, a: Action) -> bool {
+        let st = self.state();
+        let running = st == Some(State::Running);
+        match a {
+            Action::Assemble | Action::New | Action::Open => !running,
+            Action::Save | Action::SaveAs => true,
+            Action::Go | Action::Step => st == Some(State::Paused),
+            Action::Backstep => !running && self.sim.as_ref().is_some_and(|s| !s.history.is_empty()),
+            Action::Pause => running,
+            Action::Stop => matches!(st, Some(State::Running | State::Paused | State::Input)),
+            Action::Reset => self.sim.is_some() && !running,
+        }
+    }
+
+    fn msg(&mut self, text: impl Into<String>) {
+        self.messages.push(Msg { text: text.into(), line: None, error: false });
+    }
+
+    fn act(&mut self, a: Action) {
+        if !self.enabled(a) {
+            return;
+        }
+        match a {
+            Action::New => self.guard(Pending::New),
+            Action::Open => self.guard(Pending::Open(None)),
+            Action::Save => {
+                self.save(false);
+            }
+            Action::SaveAs => {
+                self.save(true);
+            }
+            Action::Assemble => self.assemble(),
+            Action::Go => {
+                let s = self.sim.as_mut().unwrap();
+                s.state = State::Running;
+                s.leaving_breakpoint = true;
+                self.budget = 0.0;
+                self.last_tick = Instant::now();
+                self.bottom = Bottom::RunIo;
+            }
+            Action::Step => {
+                let s = self.sim.as_mut().unwrap();
+                if s.needs_input() {
+                    s.state = State::Input;
+                    s.resume = false;
+                    self.bottom = Bottom::RunIo;
+                } else {
+                    self.run_steps(1);
+                }
+            }
+            Action::Backstep => {
+                if let Some(s) = &mut self.sim {
+                    s.backstep();
+                }
+            }
+            Action::Pause => {
+                self.sim.as_mut().unwrap().state = State::Paused;
+                self.msg("Execution paused.");
+            }
+            Action::Stop => {
+                self.sim.as_mut().unwrap().state = State::Done;
+                self.msg("Execution terminated by the user. Reset (F12) to run again.");
+            }
+            Action::Reset => {
+                let s = self.sim.take().unwrap();
+                self.sim = Some(Sim::new(s.prog, &s.source.join("\n"), self.start_at_main));
+                self.run_io.clear();
+                self.msg("Reset: memory and registers restored.");
+            }
+        }
+    }
+
+    /// Runs up to `n` steps (stopping at breakpoints, input and the end), printing output.
+    fn run_steps(&mut self, n: u64) {
+        let Some(s) = &mut self.sim else { return };
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(15);
+        let mut msg = None;
+        for k in 0..n {
+            if s.needs_input() {
+                s.resume = s.state == State::Running;
+                s.state = State::Input;
+                self.bottom = Bottom::RunIo;
+                break;
+            }
+            if s.state == State::Running && !s.leaving_breakpoint && self.breakpoints.contains(&s.cpu.pc) {
+                s.state = State::Paused;
+                msg = Some(format!("Stopped at breakpoint 0x{:08x}.", s.cpu.pc));
+                break;
+            }
+            s.leaving_breakpoint = false;
+            if let Some(m) = s.step(&mut out) {
+                msg = Some(m);
+                break;
+            }
+            if k % 1024 == 1023 && Instant::now() > deadline {
+                break;
+            }
+        }
+        self.run_io.push_str(&String::from_utf8_lossy(&out));
+        if self.run_io.len() > RUN_IO_LIMIT {
+            let cut = self.run_io.len() - RUN_IO_LIMIT;
+            let cut = (cut..self.run_io.len()).find(|&i| self.run_io.is_char_boundary(i)).unwrap_or(0);
+            self.run_io.drain(..cut);
+        }
+        if let Some(m) = msg {
+            let error = m.starts_with("Error");
+            self.run_io.push_str(&format!("\n{m}\n"));
+            self.messages.push(Msg { text: m, line: None, error });
+        }
+    }
+
+    /// Advances a running program according to the speed slider.
+    fn tick(&mut self, ctx: &egui::Context) {
+        if self.state() != Some(State::Running) {
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f64();
+        self.last_tick = now;
+        let n = if self.speed >= MAX_SPEED {
+            u64::MAX
+        } else {
+            self.budget = (self.budget + dt * self.speed).min(self.speed.max(1.0));
+            let n = self.budget.floor();
+            self.budget -= n;
+            n as u64
+        };
+        if n > 0 {
+            self.run_steps(n);
+        }
+        ctx.request_repaint();
+    }
+
+    fn submit_input(&mut self) {
+        let line = std::mem::take(&mut self.input_line);
+        self.run_io.push_str(&line);
+        self.run_io.push('\n');
+        let Some(s) = &mut self.sim else { return };
+        s.input.get_mut().extend_from_slice(line.as_bytes());
+        s.input.get_mut().push(b'\n');
+        if s.state == State::Input {
+            if s.resume {
+                s.state = State::Running;
+                self.last_tick = Instant::now();
+            } else {
+                s.state = State::Paused;
+                self.run_steps(1);
+            }
+        }
+    }
+
+    fn assemble(&mut self) {
+        self.messages.clear();
+        self.error_lines.clear();
+        let name = self.title().trim_end_matches(" •").to_string();
+        match asm::assemble(&self.source, &name) {
+            Ok(p) => {
+                self.msg(format!("Assemble: {name} assembled successfully ({} instructions).", (p.text_end - TEXT_BASE) / 4));
+                let text_end = p.text_end;
+                self.breakpoints.retain(|&a| a < text_end);
+                self.sim = Some(Sim::new(p, &self.source, self.start_at_main));
+                self.run_io.clear();
+                self.tab = Tab::Execute;
+                self.shown_pc = 0;
+            }
+            Err(errors) => {
+                for e in errors {
+                    let line = e.split(" line ").nth(1).and_then(|r| r.split(':').next()).and_then(|n| n.parse().ok());
+                    if let Some(l) = line {
+                        self.error_lines.insert(l);
+                    }
+                    self.messages.push(Msg { text: e, line, error: true });
+                }
+                self.messages.push(Msg {
+                    text: "Assemble: operation completed with errors. Click an error to jump to its line.".into(),
+                    line: None,
+                    error: true,
+                });
+                self.sim = None;
+                self.tab = Tab::Edit;
+                self.bottom = Bottom::Messages;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- files
+
+    fn guard(&mut self, p: Pending) {
+        if self.dirty {
+            self.confirm = Some(p);
+        } else {
+            self.proceed(p);
+        }
+    }
+
+    fn proceed(&mut self, p: Pending) {
+        match p {
+            Pending::New => {
+                self.path = None;
+                self.source = "        .data\n\n        .text\nmain:\n        \n        li   $v0, 10\n        syscall\n".into();
+                self.after_load();
+            }
+            Pending::Open(path) => {
+                let path = path.or_else(|| rfd::FileDialog::new().add_filter("MIPS assembly", &["asm", "s"]).pick_file());
+                let Some(path) = path else { return };
+                match std::fs::read_to_string(&path) {
+                    Ok(s) => {
+                        self.source = s.replace("\r\n", "\n").replace('\t', "        ");
+                        self.path = Some(path);
+                        self.after_load();
+                    }
+                    Err(e) => self.messages.push(Msg { text: format!("Cannot open {}: {e}", path.display()), line: None, error: true }),
+                }
+            }
+            Pending::Quit => {
+                self.allow_close = true;
+                self.dirty = false;
+            }
+        }
+    }
+
+    fn after_load(&mut self) {
+        self.dirty = false;
+        self.sim = None;
+        self.tab = Tab::Edit;
+        self.breakpoints.clear();
+        self.error_lines.clear();
+        self.messages.clear();
+        let t = self.title();
+        self.msg(format!("Opened {t}."));
+    }
+
+    fn save(&mut self, ask: bool) -> bool {
+        let path = match (&self.path, ask) {
+            (Some(p), false) => Some(p.clone()),
+            _ => rfd::FileDialog::new().add_filter("MIPS assembly", &["asm", "s"]).set_file_name("program.asm").save_file(),
+        };
+        let Some(path) = path else { return false };
+        match std::fs::write(&path, &self.source) {
+            Ok(()) => {
+                self.path = Some(path);
+                self.dirty = false;
+                let t = self.title();
+                self.msg(format!("Saved {t}."));
+                true
+            }
+            Err(e) => {
+                self.messages.push(Msg { text: format!("Cannot save {}: {e}", path.display()), line: None, error: true });
+                false
+            }
+        }
+    }
+
+    fn handle_close_and_drop(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(Pending::Quit);
+        }
+        if self.allow_close && self.confirm.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        if let Some(p) = dropped {
+            self.guard(Pending::Open(Some(p)));
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.confirm.clone() else { return };
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+            ui.heading("Unsaved changes");
+            ui.label(format!("{} has changes that are not saved.", self.title().trim_end_matches(" •")));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(2);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(0);
+                }
+            });
+        });
+        match choice {
+            Some(1) => {
+                self.confirm = None;
+                if self.save(false) {
+                    self.proceed(p);
+                }
+            }
+            Some(2) => {
+                self.confirm = None;
+                self.proceed(p);
+            }
+            Some(_) => {
+                self.confirm = None;
+                self.allow_close = false;
+            }
+            None => {}
+        }
+    }
+
+    // ---------------------------------------------------------- menus and toolbar
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let keys = [
+            (Modifiers::NONE, Key::F3, Action::Assemble),
+            (Modifiers::NONE, Key::F5, Action::Go),
+            (Modifiers::NONE, Key::F7, Action::Step),
+            (Modifiers::NONE, Key::F8, Action::Backstep),
+            (Modifiers::NONE, Key::F9, Action::Pause),
+            (Modifiers::NONE, Key::F11, Action::Stop),
+            (Modifiers::NONE, Key::F12, Action::Reset),
+            (Modifiers::COMMAND | Modifiers::SHIFT, Key::S, Action::SaveAs),
+            (Modifiers::COMMAND, Key::S, Action::Save),
+            (Modifiers::COMMAND, Key::O, Action::Open),
+            (Modifiers::COMMAND, Key::N, Action::New),
+        ];
+        for (m, k, a) in keys {
+            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k))) {
+                self.act(a);
+            }
+        }
+    }
+
+    fn menu(&mut self, ui: &mut Ui) {
+        let item = |app: &mut App, ui: &mut Ui, label: &str, key: &str, a: Action| {
+            if ui.add_enabled(app.enabled(a), egui::Button::new(label).shortcut_text(key)).clicked() {
+                app.act(a);
+                ui.close();
+            }
+        };
+        ui.menu_button("File", |ui| {
+            item(self, ui, "New", "⌘N", Action::New);
+            item(self, ui, "Open…", "⌘O", Action::Open);
+            item(self, ui, "Save", "⌘S", Action::Save);
+            item(self, ui, "Save As…", "⇧⌘S", Action::SaveAs);
+            ui.separator();
+            if ui.button("Quit").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+        ui.menu_button("Run", |ui| {
+            item(self, ui, "Assemble", "F3", Action::Assemble);
+            item(self, ui, "Go", "F5", Action::Go);
+            item(self, ui, "Step", "F7", Action::Step);
+            item(self, ui, "Backstep", "F8", Action::Backstep);
+            item(self, ui, "Pause", "F9", Action::Pause);
+            item(self, ui, "Stop", "F11", Action::Stop);
+            item(self, ui, "Reset", "F12", Action::Reset);
+            ui.separator();
+            if ui.add_enabled(!self.breakpoints.is_empty(), egui::Button::new("Clear all breakpoints")).clicked() {
+                self.breakpoints.clear();
+                ui.close();
+            }
+        });
+        ui.menu_button("Settings", |ui| {
+            ui.checkbox(&mut self.hex_addr, "Show addresses in hexadecimal");
+            ui.checkbox(&mut self.hex_val, "Show values in hexadecimal");
+            ui.checkbox(&mut self.ascii, "Show memory as ASCII");
+            ui.checkbox(&mut self.start_at_main, "Start execution at label main")
+                .on_hover_text("Otherwise execution starts at the first instruction, as in MARS. Applies on the next assemble or reset.");
+            ui.separator();
+            egui::widgets::global_theme_preference_buttons(ui);
+        });
+        ui.menu_button("Tools", |ui| {
+            if ui.button(format!("{} Bitmap Display", icon::MONITOR)).clicked() {
+                self.bitmap.open = true;
+                ui.close();
+            }
+        });
+        ui.menu_button("Help", |ui| {
+            if ui.button(format!("{} Help", icon::QUESTION)).clicked() {
+                self.help = true;
+                ui.close();
+            }
+            if ui.button(format!("{} About rmars", icon::INFO)).clicked() {
+                self.about = true;
+                ui.close();
+            }
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let big = |s: &str| RichText::new(s).size(18.0);
+            let buttons: [(&str, &str, Action); 11] = [
+                (icon::FILE_PLUS, "New file (⌘N)", Action::New),
+                (icon::FOLDER_OPEN, "Open a file (⌘O)", Action::Open),
+                (icon::FLOPPY_DISK, "Save (⌘S)", Action::Save),
+                ("|", "", Action::Save),
+                (icon::HAMMER, "Assemble the program (F3): check syntax and load it into memory", Action::Assemble),
+                (icon::PLAY, "Go (F5): run until exit, a breakpoint or input", Action::Go),
+                (icon::SKIP_FORWARD, "Step (F7): run one instruction", Action::Step),
+                (icon::SKIP_BACK, "Backstep (F8): undo the last instruction, memory included", Action::Backstep),
+                (icon::PAUSE, "Pause (F9): stop running, keep the state; Go resumes", Action::Pause),
+                (icon::STOP, "Stop (F11): end the run", Action::Stop),
+                (icon::ARROW_COUNTER_CLOCKWISE, "Reset (F12): reload memory and registers", Action::Reset),
+            ];
+            for (glyph, tip, a) in buttons {
+                if glyph == "|" {
+                    ui.separator();
+                    continue;
+                }
+                if ui.add_enabled(self.enabled(a), egui::Button::new(big(glyph))).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                    self.act(a);
+                }
+            }
+            ui.separator();
+            ui.label("Run speed").on_hover_text("Instructions per second while running with Go. Slow speeds let you watch the highlight move.");
+            ui.add(
+                egui::Slider::new(&mut self.speed, 1.0..=MAX_SPEED)
+                    .logarithmic(true)
+                    .custom_formatter(|v, _| if v >= MAX_SPEED { "max".into() } else { format!("{v:.0}/s") }),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let (text, color) = match &self.sim {
+                    None => ("not assembled".to_string(), ui.visuals().weak_text_color()),
+                    Some(s) => {
+                        let st = match s.state {
+                            State::Paused if s.steps == 0 => "ready",
+                            State::Paused => "paused",
+                            State::Running => "running",
+                            State::Input => "waiting for input",
+                            State::Done => "finished",
+                        };
+                        let c = match s.state {
+                            State::Running => Color32::from_rgb(60, 170, 90),
+                            State::Input => Color32::from_rgb(220, 150, 40),
+                            _ => ui.visuals().text_color(),
+                        };
+                        (format!("{st} · {} steps · pc 0x{:08x}", s.steps, s.cpu.pc), c)
+                    }
+                };
+                ui.label(RichText::new(text).color(color).monospace());
+                ui.label(RichText::new(self.title()).strong());
+            });
+        });
+    }
+
+    // ---------------------------------------------------------- edit view
+
+    fn editor(&mut self, ui: &mut Ui) {
+        let font = FontId::monospace(14.0);
+        let row_h = ui.fonts_mut(|f| f.row_height(&font));
+        let lines = self.source.lines().count().max(1) + usize::from(self.source.ends_with('\n'));
+        let id = egui::Id::unique("editor");
+        let mut scroll = egui::ScrollArea::both().auto_shrink(false);
+        if let Some(l) = self.jump_line.take() {
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                let idx: usize = self.source.split_inclusive('\n').take(l - 1).map(|s| s.chars().count()).sum();
+                let c = egui::text::CCursor::new(idx);
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(c)));
+                st.store(ui.ctx(), id);
+            }
+            ui.memory_mut(|m| m.request_focus(id));
+            scroll = scroll.vertical_scroll_offset(((l as f32 - 5.0) * row_h).max(0.0));
+        }
+        scroll.show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let mut nums = LayoutJob::default();
+                for n in 1..=lines {
+                    let color = if self.error_lines.contains(&n) { Color32::from_rgb(230, 70, 70) } else { ui.visuals().weak_text_color() };
+                    nums.append(&format!("{n:>4}\n"), 0.0, TextFormat::simple(font.clone(), color));
+                }
+                ui.label(nums);
+                let dark = ui.visuals().dark_mode;
+                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                    let job = highlight(buf.as_str(), &font, dark);
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+                let out = egui::TextEdit::multiline(&mut self.source)
+                    .id(id)
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(40)
+                    .lock_focus(true)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                if out.response.changed() {
+                    self.dirty = true;
+                }
+            });
+        });
+    }
+
+    // ---------------------------------------------------------- execute view
+
+    fn execute(&mut self, ui: &mut Ui) {
+        if self.sim.is_none() {
+            ui.label("Assemble the program first (F3).");
+            return;
+        }
+        egui::Panel::right("labels").resizable(true).default_size(200.0).show(ui, |ui| self.labels(ui));
+        egui::Panel::top("text_segment").resizable(true).default_size(ui.available_height() * 0.55).show(ui, |ui| {
+            ui.label(RichText::new("Text Segment").strong())
+                .on_hover_text("The assembled program. Tick Bkpt to stop there when running with Go. The highlighted row runs next.");
+            self.text_segment(ui);
+        });
+        egui::CentralPanel::default().show(ui, |ui| self.data_segment(ui));
+    }
+
+    fn text_segment(&mut self, ui: &mut Ui) {
+        let s = self.sim.as_ref().unwrap();
+        let rows = ((s.prog.text_end - TEXT_BASE) / 4) as usize;
+        let pc = s.cpu.pc;
+        let mut table = TableBuilder::new(ui)
+            .id_salt("text")
+            .striped(true)
+            .resizable(true)
+            .auto_shrink(false)
+            .column(Column::exact(36.0))
+            .column(Column::initial(90.0))
+            .column(Column::initial(90.0))
+            .column(Column::initial(220.0))
+            .column(Column::remainder());
+        if pc != self.shown_pc && (TEXT_BASE..s.prog.text_end).contains(&pc) {
+            table = table.scroll_to_row(((pc - TEXT_BASE) / 4) as usize, Some(Align::Center));
+        }
+        self.shown_pc = pc;
+        let mut toggle = None;
+        let (hex_addr, hex_val) = (self.hex_addr, self.hex_val);
+        table
+            .header(20.0, |mut h| {
+                for t in ["Bkpt", "Address", "Code", "Basic", "Source"] {
+                    h.col(|ui| {
+                        ui.strong(t);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(18.0, rows, |mut row| {
+                    let a = TEXT_BASE + 4 * row.index() as u32;
+                    let w = s.cpu.mem.word(a);
+                    row.set_selected(a == pc);
+                    row.col(|ui| {
+                        let mut on = self.breakpoints.contains(&a);
+                        if ui.checkbox(&mut on, "").changed() {
+                            toggle = Some(a);
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.monospace(fmt_addr(a, hex_addr));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(fmt_val(w, hex_val));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(disasm(w, a));
+                    });
+                    row.col(|ui| {
+                        let line = s.prog.lines.get(&a).copied();
+                        let first = line.is_some() && (a == TEXT_BASE || s.prog.lines.get(&(a - 4)) != line.as_ref());
+                        if let (true, Some(l)) = (first, line) {
+                            let text = s.source.get(l - 1).map_or("", |t| t.trim());
+                            ui.monospace(format!("{l:>4}: {text}"));
+                        }
+                    });
+                });
+            });
+        if let Some(a) = toggle
+            && !self.breakpoints.remove(&a)
+        {
+            self.breakpoints.insert(a);
+        }
+    }
+
+    fn data_segment(&mut self, ui: &mut Ui) {
+        let (gp, sp) = {
+            let c = &self.sim.as_ref().unwrap().cpu;
+            (c.regs[28], c.regs[29])
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Data Segment").strong())
+                .on_hover_text("Memory, 8 words per row. Cells written by the last step are highlighted.");
+            let bases = [
+                (".data", DATA_BASE),
+                (".extern", 0x1000_0000),
+                ("heap", 0x1004_0000),
+                ("$gp", gp & !31),
+                ("$sp", sp & !31),
+                (".text", TEXT_BASE),
+                ("MMIO", 0xffff_0000),
+            ];
+            let current = bases.iter().find(|b| b.1 == self.data_base).map_or("custom".to_string(), |b| b.0.to_string());
+            egui::ComboBox::from_id_salt("base").selected_text(current).show_ui(ui, |ui| {
+                for (name, b) in bases {
+                    ui.selectable_value(&mut self.data_base, b, format!("{name}  (0x{b:08x})"));
+                }
+            });
+            let r = ui.add(egui::TextEdit::singleline(&mut self.goto).hint_text("go to address").desired_width(110.0));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                match parse_num(&self.goto) {
+                    Some(a) => self.data_base = a & !31,
+                    None => self.msg(format!("\"{}\" is not an address", self.goto)),
+                }
+            }
+            ui.checkbox(&mut self.hex_val, "Hex values");
+            ui.checkbox(&mut self.ascii, "ASCII");
+        });
+        let s = self.sim.as_ref().unwrap();
+        let base = self.data_base;
+        let rows = DATA_ROWS.min(((u32::MAX - base) / 32) as usize + 1);
+        let (hex_addr, hex_val, ascii) = (self.hex_addr, self.hex_val, self.ascii);
+        let highlight = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
+        TableBuilder::new(ui)
+            .id_salt(("data", base))
+            .striped(true)
+            .auto_shrink(false)
+            .column(Column::exact(100.0))
+            .columns(Column::initial(96.0).at_least(60.0), 8)
+            .header(20.0, |mut h| {
+                h.col(|ui| {
+                    ui.strong("Address");
+                });
+                for k in 0..8 {
+                    h.col(|ui| {
+                        ui.strong(format!("+{:x}", k * 4));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(18.0, rows, |mut row| {
+                    let a = base + 32 * row.index() as u32;
+                    row.col(|ui| {
+                        ui.monospace(fmt_addr(a, hex_addr));
+                    });
+                    for k in 0..8 {
+                        let wa = a + 4 * k;
+                        row.col(|ui| {
+                            if s.written.contains(&wa) {
+                                ui.painter().rect_filled(ui.max_rect(), 2.0, highlight);
+                            }
+                            let text = if ascii {
+                                (0..4).map(|b| printable(s.cpu.mem.get(wa + b))).collect()
+                            } else {
+                                fmt_val(s.cpu.mem.word(wa), hex_val)
+                            };
+                            ui.monospace(text);
+                        });
+                    }
+                });
+            });
+    }
+
+    fn labels(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Labels").strong()).on_hover_text("Click a label to show it in the Text or Data Segment.");
+        ui.add(egui::TextEdit::singleline(&mut self.label_filter).hint_text(format!("{} filter", icon::MAGNIFYING_GLASS)));
+        let s = self.sim.as_ref().unwrap();
+        let filter = self.label_filter.to_lowercase();
+        let mut labels: Vec<(&String, &u32)> = s.prog.symbols.iter().filter(|(n, _)| n.to_lowercase().contains(&filter)).collect();
+        labels.sort_by_key(|(n, a)| (**a, n.as_str()));
+        let mut go = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::Grid::new("labels").striped(true).num_columns(2).show(ui, |ui| {
+                for (name, &a) in labels {
+                    if ui.link(name.as_str()).clicked() {
+                        go = Some(a);
+                    }
+                    ui.monospace(fmt_addr(a, self.hex_addr));
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(a) = go {
+            if a < s.prog.text_end && a >= TEXT_BASE {
+                self.shown_pc = u32::MAX; // forces a scroll; ponytail: scrolls to pc, not the label
+                self.msg(format!("Label at 0x{a:08x} is in the Text Segment (row {}).", (a - TEXT_BASE) / 4));
+            } else {
+                self.data_base = a & !31;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- registers
+
+    fn registers(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.reg_tab, RegTab::Registers, "Registers");
+            ui.selectable_value(&mut self.reg_tab, RegTab::Coproc1, "Coproc 1 (FPU)");
+        });
+        ui.separator();
+        let Some(s) = &mut self.sim else {
+            ui.label("Registers appear after assembling.");
+            return;
+        };
+        let editable = s.state != State::Running;
+        let changed_bg = Color32::from_rgb(70, 150, 90).gamma_multiply(0.45);
+        let hex = self.hex_val;
+        let rows: Vec<(String, String, usize)> = match self.reg_tab {
+            RegTab::Registers => (0..REG_ROWS)
+                .map(|k| match k {
+                    0..32 => (format!("${}", REG_NAMES[k]), k.to_string(), k),
+                    32 => ("pc".into(), String::new(), k),
+                    33 => ("hi".into(), String::new(), k),
+                    _ => ("lo".into(), String::new(), k),
+                })
+                .collect(),
+            RegTab::Coproc1 => (0..32).map(|n| (format!("$f{n}"), String::new(), REG_ROWS + n)).collect(),
+        };
+        let fp = self.reg_tab == RegTab::Coproc1;
+        let mut commit = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            egui::Grid::new(("regs", fp)).striped(true).num_columns(3).min_col_width(50.0).show(ui, |ui| {
+                ui.strong("Name");
+                ui.strong(if fp { "Float" } else { "Number" });
+                ui.strong(if fp { "Double" } else { "Value" });
+                ui.end_row();
+                for (name, num, k) in rows {
+                    let v = reg_value(&s.cpu, k);
+                    let label = RichText::new(&name).monospace();
+                    let r = ui.label(label);
+                    if s.changed.contains(&k) {
+                        ui.painter().rect_filled(r.rect.expand(2.0), 2.0, changed_bg);
+                    }
+                    if fp {
+                        let n = k - REG_ROWS;
+                        let single = if hex { format!("0x{v:08x}") } else { f32::from_bits(v).to_string() };
+                        ui.monospace(single);
+                        if n.is_multiple_of(2) {
+                            let d = (s.cpu.f[n + 1] as u64) << 32 | v as u64;
+                            ui.monospace(if hex { format!("0x{d:016x}") } else { f64::from_bits(d).to_string() });
+                        } else {
+                            ui.label("");
+                        }
+                    } else {
+                        ui.monospace(num);
+                        let shown = fmt_val(v, hex);
+                        match &mut self.reg_edit {
+                            Some((ek, text)) if *ek == k => {
+                                let r = ui.add(egui::TextEdit::singleline(text).desired_width(100.0).font(egui::TextStyle::Monospace));
+                                r.request_focus();
+                                if r.lost_focus() {
+                                    commit = Some((k, text.clone(), ui.input(|i| i.key_pressed(Key::Enter))));
+                                }
+                            }
+                            _ => {
+                                let r = ui.add(egui::Label::new(RichText::new(&shown).monospace()).sense(egui::Sense::click()));
+                                let r = r.on_hover_text(if editable && k != 0 {
+                                    format!("{} = {}\nDouble-click to edit", v as i32, fmt_val(v, true))
+                                } else {
+                                    format!("{} = {}", v as i32, fmt_val(v, true))
+                                });
+                                if editable && k != 0 && r.double_clicked() {
+                                    self.reg_edit = Some((k, shown));
+                                }
+                            }
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            if fp {
+                ui.add_space(8.0);
+                ui.label("Condition flags").on_hover_text("Set by c.eq/c.lt/c.le, tested by bc1t/bc1f and movt/movf.");
+                ui.horizontal(|ui| {
+                    for cc in 0..8 {
+                        let mut on = s.cpu.fcc >> cc & 1 == 1;
+                        if ui.add_enabled(editable, egui::Checkbox::new(&mut on, cc.to_string())).changed() {
+                            s.cpu.fcc ^= 1 << cc;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some((k, text, apply)) = commit {
+            self.reg_edit = None;
+            if apply {
+                match parse_num(&text) {
+                    Some(v) => set_reg(&mut s.cpu, k, v),
+                    None => self.messages.push(Msg { text: format!("\"{text}\" is not a number"), line: None, error: true }),
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- messages and run i/o
+
+    fn io_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.bottom, Bottom::Messages, "Messages");
+            ui.selectable_value(&mut self.bottom, Bottom::RunIo, "Run I/O");
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(format!("{} Clear", icon::BROOM)).clicked() {
+                    match self.bottom {
+                        Bottom::Messages => self.messages.clear(),
+                        Bottom::RunIo => self.run_io.clear(),
+                    }
+                }
+            });
+        });
+        ui.separator();
+        match self.bottom {
+            Bottom::Messages => {
+                let mut jump = None;
+                egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+                    for m in &self.messages {
+                        let mut text = RichText::new(&m.text).monospace();
+                        if m.error {
+                            text = text.color(Color32::from_rgb(230, 80, 80));
+                        }
+                        if m.line.is_some() {
+                            if ui.link(text).on_hover_text("Go to this line").clicked() {
+                                jump = m.line;
+                            }
+                        } else {
+                            ui.label(text);
+                        }
+                    }
+                });
+                if let Some(l) = jump {
+                    self.tab = Tab::Edit;
+                    self.jump_line = Some(l);
+                }
+            }
+            Bottom::RunIo => {
+                let waiting = self.state() == Some(State::Input);
+                let input_h = if self.sim.is_some() { 30.0 } else { 0.0 };
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .stick_to_bottom(true)
+                    .max_height(ui.available_height() - input_h)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&self.run_io).monospace()).wrap());
+                    });
+                if self.sim.is_some() {
+                    ui.horizontal(|ui| {
+                        let hint = if waiting { "The program is waiting for input: type and press Enter" } else { "Type input ahead of time and press Enter" };
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.input_line).hint_text(hint).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                        if waiting && !r.has_focus() {
+                            r.request_focus();
+                        }
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            self.submit_input();
+                            r.request_focus();
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- tools
+
+    fn bitmap_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.bitmap.open;
+        egui::Window::new(format!("{} Bitmap Display", icon::MONITOR)).open(&mut open).resizable(false).show(ctx, |ui| {
+            let b = &mut self.bitmap;
+            ui.label("Each unit is one word of memory: 0x00RRGGBB, row by row from the base address.");
+            egui::Grid::new("bitmap_cfg").num_columns(2).show(ui, |ui| {
+                let pick = |ui: &mut Ui, id: &str, v: &mut u32, opts: &[u32]| {
+                    egui::ComboBox::from_id_salt(id).selected_text(v.to_string()).show_ui(ui, |ui| {
+                        for &o in opts {
+                            ui.selectable_value(v, o, o.to_string());
+                        }
+                    });
+                };
+                ui.label("Unit size (pixels)");
+                pick(ui, "unit", &mut b.unit, &[1, 2, 4, 8, 16, 32]);
+                ui.end_row();
+                ui.label("Display width");
+                pick(ui, "width", &mut b.width, &[64, 128, 256, 512, 1024]);
+                ui.end_row();
+                ui.label("Display height");
+                pick(ui, "height", &mut b.height, &[64, 128, 256, 512, 1024]);
+                ui.end_row();
+                ui.label("Base address");
+                egui::ComboBox::from_id_salt("bbase").selected_text(format!("0x{:08x}", b.base)).show_ui(ui, |ui| {
+                    for (n, a) in [("global data", 0x1000_0000), ("$gp", 0x1000_8000), ("static data", DATA_BASE), ("heap", 0x1004_0000), ("MMIO", 0xffff_0000)] {
+                        ui.selectable_value(&mut b.base, a, format!("0x{a:08x} ({n})"));
+                    }
+                });
+                ui.end_row();
+            });
+            let (cols, rows) = ((b.width / b.unit).max(1) as usize, (b.height / b.unit).max(1) as usize);
+            let mut img = egui::ColorImage::filled([cols, rows], Color32::BLACK);
+            if let Some(s) = &self.sim {
+                for (k, px) in img.pixels_mut().iter_mut().enumerate() {
+                    let w = s.cpu.mem.word(b.base.wrapping_add(4 * k as u32));
+                    *px = Color32::from_rgb((w >> 16) as u8, (w >> 8) as u8, w as u8);
+                }
+            }
+            let tex = b.texture.get_or_insert_with(|| ctx.load_texture("bitmap", img.clone(), egui::TextureOptions::NEAREST));
+            tex.set(img, egui::TextureOptions::NEAREST);
+            ui.image((tex.id(), vec2(b.width as f32, b.height as f32)));
+        });
+        self.bitmap.open = open;
+        if open && self.state() == Some(State::Running) {
+            ctx.request_repaint();
+        }
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        egui::Window::new("About rmars").open(&mut self.about).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.heading(format!("rmars {}", env!("CARGO_PKG_VERSION")));
+            ui.label("A MIPS32 assembler and simulator written in Rust.");
+            ui.label("Compatible with MARS, the MIPS Assembler and Runtime Simulator by Pete Sanderson and Kenneth Vollmar (Missouri State University). rmars is an independent project.");
+            ui.hyperlink("https://github.com/eduardperreca/rmars");
+            ui.label("MIT License");
+        });
+    }
+
+    fn help_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.help;
+        egui::Window::new(format!("{} Help", icon::QUESTION)).open(&mut open).default_size([720.0, 520.0]).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for (k, t) in ["Overview", "Instructions", "Pseudo-instructions", "Directives", "Syscalls", "Shortcuts"].iter().enumerate() {
+                    ui.selectable_value(&mut self.help_tab, k, *t);
+                }
+            });
+            if (1..=4).contains(&self.help_tab) {
+                ui.add(egui::TextEdit::singleline(&mut self.help_filter).hint_text(format!("{} search", icon::MAGNIFYING_GLASS)));
+            }
+            ui.separator();
+            let f = self.help_filter.to_lowercase();
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let table = |ui: &mut Ui, id: &str, rows: &[(&str, &str)]| {
+                    egui::Grid::new(id).striped(true).num_columns(2).show(ui, |ui| {
+                        for (a, b) in rows.iter().filter(|(a, b)| a.to_lowercase().contains(&f) || b.to_lowercase().contains(&f)) {
+                            ui.monospace(*a);
+                            ui.label(*b);
+                            ui.end_row();
+                        }
+                    });
+                };
+                match self.help_tab {
+                    0 => {
+                        for (title, body) in OVERVIEW {
+                            ui.label(RichText::new(*title).strong().size(15.0));
+                            ui.label(*body);
+                            ui.add_space(8.0);
+                        }
+                    }
+                    1 => table(ui, "ins", INSTRUCTIONS),
+                    2 => table(ui, "pseudo", PSEUDO),
+                    3 => table(ui, "dir", DIRECTIVES),
+                    4 => table(ui, "sys", SYSCALLS),
+                    _ => table(ui, "keys", SHORTCUTS),
+                }
+            });
+        });
+        self.help = open;
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn fmt_addr(a: u32, hex: bool) -> String {
+    if hex { format!("0x{a:08x}") } else { a.to_string() }
+}
+
+fn fmt_val(v: u32, hex: bool) -> String {
+    if hex { format!("0x{v:08x}") } else { (v as i32).to_string() }
+}
+
+fn printable(b: u8) -> char {
+    match b {
+        0 => '·',
+        b'\n' => '⏎',
+        0x20..=0x7e => b as char,
+        _ => '.',
+    }
+}
+
+fn parse_num(s: &str) -> Option<u32> {
+    let s = s.trim();
+    let (neg, s) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
+    let v = match s.strip_prefix("0x").or(s.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16).ok()?,
+        None => s.parse::<u32>().ok()?,
+    };
+    Some(if neg { v.wrapping_neg() } else { v })
+}
+
+/// Syntax colouring for the editor, one line at a time.
+fn highlight(src: &str, font: &FontId, dark: bool) -> LayoutJob {
+    let pal = |r, g, b, lr, lg, lb| if dark { Color32::from_rgb(r, g, b) } else { Color32::from_rgb(lr, lg, lb) };
+    let plain = pal(220, 220, 220, 30, 30, 30);
+    let comment = pal(110, 140, 110, 90, 130, 90);
+    let directive = pal(200, 140, 230, 140, 60, 170);
+    let register = pal(240, 170, 90, 180, 90, 0);
+    let number = pal(120, 190, 240, 20, 100, 180);
+    let string = pal(150, 210, 120, 40, 130, 40);
+    let mnemonic = pal(110, 170, 255, 0, 70, 190);
+    let label = pal(255, 220, 120, 150, 100, 0);
+    let mut job = LayoutJob::default();
+    let mut put = |s: &str, c: Color32| job.append(s, 0.0, TextFormat::simple(font.clone(), c));
+    for line in src.split_inclusive('\n') {
+        let b = line.as_bytes();
+        let mut i = 0;
+        let mut seen_word = false;
+        while i < b.len() {
+            let c = b[i];
+            let start = i;
+            let color = match c {
+                b'#' => {
+                    i = b.len();
+                    comment
+                }
+                b'"' | b'\'' => {
+                    i += 1;
+                    while i < b.len() && b[i] != c && b[i] != b'\n' {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                    i = (i + 1).min(b.len());
+                    string
+                }
+                b'$' => {
+                    i += 1;
+                    while i < b.len() && b[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                    register
+                }
+                b'0'..=b'9' => {
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
+                        i += 1;
+                    }
+                    number
+                }
+                _ if c.is_ascii_alphabetic() || c == b'_' || c == b'.' => {
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                        i += 1;
+                    }
+                    if c == b'.' {
+                        directive
+                    } else if b.get(i) == Some(&b':') {
+                        label
+                    } else if !seen_word {
+                        seen_word = true;
+                        mnemonic
+                    } else {
+                        plain
+                    }
+                }
+                _ => {
+                    i += 1;
+                    while i < b.len() && !b"#\"'$_.".contains(&b[i]) && !b[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                    plain
+                }
+            };
+            // Keep multi-byte UTF-8 intact: extend to a char boundary.
+            while i < line.len() && !line.is_char_boundary(i) {
+                i += 1;
+            }
+            let i2 = i.min(line.len());
+            put(&line[start..i2], color);
+            i = i2;
+        }
+    }
+    job
+}
+
+// ---------------------------------------------------------------- help content
+
+const OVERVIEW: &[(&str, &str)] = &[
+    (
+        "Workflow",
+        "1. Write or open a program in the Edit tab.\n2. Assemble it (F3). Errors are listed under Messages: click one to jump to its line.\n3. The Execute tab opens. Run it with Go (F5), or one instruction at a time with Step (F7). Backstep (F8) undoes instructions, memory included.\n4. Program output and keyboard input are in Run I/O at the bottom.",
+    ),
+    (
+        "Edit tab",
+        "A code editor with line numbers and syntax colours. Lines with assembly errors have red line numbers. Files can also be opened by dropping them on the window.",
+    ),
+    (
+        "Execute tab: Text Segment",
+        "One row per machine instruction. Address is where it lives in memory, Code is the 32-bit word, Basic is the real instruction (pseudo-instructions such as li or la become one or more of these), and Source is the line you wrote. The highlighted row is the next instruction to run. Tick Bkpt to set a breakpoint: Go stops before running that instruction.",
+    ),
+    (
+        "Execute tab: Data Segment",
+        "Memory as 32-bit words, eight per row. Pick a region from the menu (.data, heap, $gp, $sp, …) or type an address. Words written by the last instruction are highlighted. The ASCII box shows the bytes as characters instead, in memory order.",
+    ),
+    (
+        "Labels",
+        "Every label in the program with its address. Click a data label to show it in the Data Segment.",
+    ),
+    (
+        "Registers",
+        "The 32 general registers plus pc, hi and lo. Registers changed by the last instruction are highlighted. Double-click a value to edit it while the program is not running (decimal or 0x hex). Coproc 1 shows the floating-point registers: each even/odd pair also forms a double, and the eight condition flags are below.",
+    ),
+    (
+        "Run speed",
+        "How many instructions per second Go executes. At \"max\" it runs as fast as possible; low speeds let you watch the highlight move through the code.",
+    ),
+    (
+        "Bitmap Display (Tools)",
+        "Draws a region of memory as pixels, one word per unit, in 0x00RRGGBB format. With the default 8×8 units on 512×256 it shows 64×32 words starting at the base address.",
+    ),
+    (
+        "Differences from MARS",
+        "Not yet supported: exception handlers (.ktext, coprocessor 0), .macro, .include, the keyboard and display MMIO tool, and editing memory cells. Branch delay slots are off, as in the MARS default.",
+    ),
+];
+
+const INSTRUCTIONS: &[(&str, &str)] = &[
+    ("add $t1, $t2, $t3", "$t1 = $t2 + $t3; traps on signed overflow"),
+    ("addu $t1, $t2, $t3", "$t1 = $t2 + $t3, no overflow trap"),
+    ("addi $t1, $t2, -100", "$t1 = $t2 + immediate; traps on signed overflow"),
+    ("addiu $t1, $t2, -100", "$t1 = $t2 + immediate, no overflow trap"),
+    ("sub $t1, $t2, $t3", "$t1 = $t2 - $t3; traps on signed overflow"),
+    ("subu $t1, $t2, $t3", "$t1 = $t2 - $t3, no overflow trap"),
+    ("and $t1, $t2, $t3", "bitwise AND"),
+    ("andi $t1, $t2, 0xff", "bitwise AND with a zero-extended immediate"),
+    ("or $t1, $t2, $t3", "bitwise OR"),
+    ("ori $t1, $t2, 0xff", "bitwise OR with a zero-extended immediate"),
+    ("xor $t1, $t2, $t3", "bitwise exclusive OR"),
+    ("xori $t1, $t2, 0xff", "exclusive OR with a zero-extended immediate"),
+    ("nor $t1, $t2, $t3", "bitwise NOT OR"),
+    ("slt $t1, $t2, $t3", "$t1 = 1 if $t2 < $t3 (signed), else 0"),
+    ("sltu $t1, $t2, $t3", "$t1 = 1 if $t2 < $t3 (unsigned), else 0"),
+    ("slti $t1, $t2, -100", "set if less than immediate (signed)"),
+    ("sltiu $t1, $t2, 100", "set if less than sign-extended immediate (unsigned compare)"),
+    ("lui $t1, 0x1001", "$t1 = immediate << 16"),
+    ("sll $t1, $t2, 10", "shift left logical by a constant"),
+    ("srl $t1, $t2, 10", "shift right logical by a constant"),
+    ("sra $t1, $t2, 10", "shift right arithmetic (keeps the sign)"),
+    ("sllv $t1, $t2, $t3", "shift left logical by $t3 (low 5 bits)"),
+    ("srlv $t1, $t2, $t3", "shift right logical by $t3"),
+    ("srav $t1, $t2, $t3", "shift right arithmetic by $t3"),
+    ("mult $t1, $t2", "hi:lo = $t1 * $t2 (signed 64-bit product)"),
+    ("multu $t1, $t2", "hi:lo = $t1 * $t2 (unsigned)"),
+    ("mul $t1, $t2, $t3", "$t1 = low 32 bits of $t2 * $t3 (also sets hi:lo)"),
+    ("madd $t1, $t2", "hi:lo += $t1 * $t2 (signed)"),
+    ("maddu $t1, $t2", "hi:lo += $t1 * $t2 (unsigned)"),
+    ("msub $t1, $t2", "hi:lo -= $t1 * $t2 (signed)"),
+    ("msubu $t1, $t2", "hi:lo -= $t1 * $t2 (unsigned)"),
+    ("div $t1, $t2", "lo = $t1 / $t2, hi = $t1 % $t2 (signed); dividing by zero leaves them unchanged"),
+    ("divu $t1, $t2", "unsigned divide into lo and hi"),
+    ("mfhi $t1", "$t1 = hi"),
+    ("mflo $t1", "$t1 = lo"),
+    ("mthi $t1", "hi = $t1"),
+    ("mtlo $t1", "lo = $t1"),
+    ("clz $t1, $t2", "count leading zero bits"),
+    ("clo $t1, $t2", "count leading one bits"),
+    ("movz $t1, $t2, $t3", "$t1 = $t2 if $t3 == 0"),
+    ("movn $t1, $t2, $t3", "$t1 = $t2 if $t3 != 0"),
+    ("movf $t1, $t2, 1", "$t1 = $t2 if FP condition flag 1 is false"),
+    ("movt $t1, $t2, 1", "$t1 = $t2 if FP condition flag 1 is true"),
+    ("lw $t1, -100($t2)", "load the word at $t2 - 100 (address must be a multiple of 4)"),
+    ("lh $t1, -100($t2)", "load a halfword, sign-extended"),
+    ("lhu $t1, -100($t2)", "load a halfword, zero-extended"),
+    ("lb $t1, -100($t2)", "load a byte, sign-extended"),
+    ("lbu $t1, -100($t2)", "load a byte, zero-extended"),
+    ("lwl $t1, -100($t2)", "load the left part of an unaligned word"),
+    ("lwr $t1, -100($t2)", "load the right part of an unaligned word"),
+    ("ll $t1, -100($t2)", "load linked (same as lw here)"),
+    ("sw $t1, -100($t2)", "store a word"),
+    ("sh $t1, -100($t2)", "store the low halfword"),
+    ("sb $t1, -100($t2)", "store the low byte"),
+    ("swl $t1, -100($t2)", "store the left part of an unaligned word"),
+    ("swr $t1, -100($t2)", "store the right part of an unaligned word"),
+    ("sc $t1, -100($t2)", "store conditional: stores and sets $t1 = 1 (always succeeds here)"),
+    ("beq $t1, $t2, label", "branch if equal"),
+    ("bne $t1, $t2, label", "branch if not equal"),
+    ("blez $t1, label", "branch if <= 0"),
+    ("bgtz $t1, label", "branch if > 0"),
+    ("bltz $t1, label", "branch if < 0"),
+    ("bgez $t1, label", "branch if >= 0"),
+    ("bltzal $t1, label", "if < 0: $ra = return address, branch"),
+    ("bgezal $t1, label", "if >= 0: $ra = return address, branch"),
+    ("j label", "jump"),
+    ("jal label", "jump and link: $ra = return address"),
+    ("jr $t1", "jump to the address in $t1 (jr $ra returns)"),
+    ("jalr $t1", "call the address in $t1; $ra = return address"),
+    ("syscall", "system call: service number in $v0 (see Syscalls)"),
+    ("break", "stop with a runtime error"),
+    ("nop", "do nothing"),
+    ("add.s $f0, $f1, $f2", "single precision add (also sub.s, mul.s, div.s; .d for double)"),
+    ("sqrt.s $f0, $f1", "square root (also abs, neg, mov; .s or .d)"),
+    ("cvt.d.s $f2, $f1", "convert between s (single), d (double) and w (32-bit integer)"),
+    ("round.w.s $f0, $f1", "round to integer, ties to even (also trunc, ceil, floor; .s or .d)"),
+    ("c.eq.s $f0, $f1", "condition flag 0 = ($f0 == $f1) (also c.lt, c.le; optional flag number first)"),
+    ("bc1t label", "branch if FP condition flag 0 is true (bc1t 2, label for flag 2)"),
+    ("bc1f label", "branch if FP condition flag 0 is false"),
+    ("movt.s $f0, $f1, 1", "move if flag 1 is true (also movf, movz/movn with an integer register)"),
+    ("mfc1 $t1, $f1", "copy FP register bits to an integer register"),
+    ("mtc1 $t1, $f1", "copy integer register bits to an FP register"),
+    ("lwc1 $f1, 4($t2)", "load single (also l.s); ldc1 / l.d load a double into an even register"),
+    ("swc1 $f1, 4($t2)", "store single (also s.s); sdc1 / s.d store a double"),
+];
+
+const PSEUDO: &[(&str, &str)] = &[
+    ("li $t1, 100000", "load any 32-bit constant"),
+    ("la $t1, label", "load the address of a label"),
+    ("lw $t1, label", "load from a label (also label+4 and label($t2); works for every load and store)"),
+    ("move $t1, $t2", "copy a register"),
+    ("neg $t1, $t2", "$t1 = -$t2"),
+    ("not $t1, $t2", "bitwise NOT"),
+    ("abs $t1, $t2", "absolute value"),
+    ("b label", "unconditional branch"),
+    ("beqz $t1, label", "branch if zero"),
+    ("bnez $t1, label", "branch if not zero"),
+    ("blt $t1, $t2, label", "branch if less than (also bgt, ble, bge; a constant works as second operand)"),
+    ("bltu $t1, $t2, label", "unsigned versions: bltu, bgtu, bleu, bgeu"),
+    ("seq $t1, $t2, $t3", "$t1 = ($t2 == $t3) (also sne, sge, sgt, sle and unsigned sgeu, sgtu, sleu)"),
+    ("rol $t1, $t2, 4", "rotate left (also ror; the amount can be a register)"),
+    ("mulu $t1, $t2, $t3", "unsigned multiply, low word in $t1"),
+    ("div $t1, $t2, $t3", "$t1 = $t2 / $t3; breaks on division by zero (also divu, rem, remu)"),
+    ("addi $t1, $t2, 100000", "immediates of any size work on all ALU instructions and on beq/bne"),
+    ("subi $t1, $t2, 100", "subtract an immediate (also subiu)"),
+    ("mfc1.d $t0, $f2", "copy a double to $t0 and $t1 (also mtc1.d)"),
+];
+
+const DIRECTIVES: &[(&str, &str)] = &[
+    (".text", "following lines are instructions (default address 0x00400000)"),
+    (".data", "following lines are data (default address 0x10010000)"),
+    (".word 1, 2, label", "32-bit words; value:count repeats (.word 0:10)"),
+    (".half 1, 2", "16-bit halfwords"),
+    (".byte 1, 'a'", "8-bit bytes"),
+    (".ascii \"text\"", "string without terminator"),
+    (".asciiz \"text\"", "string with a terminating zero byte"),
+    (".space 100", "reserve bytes (zero-filled)"),
+    (".align 2", "align the next data to 2^n bytes"),
+    (".float 1.5", "single precision floats"),
+    (".double 1.5", "double precision floats"),
+    (".eqv NAME 10", "replace NAME with 10 in the lines that follow"),
+    (".globl main", "accepted and ignored"),
+];
+
+const SYSCALLS: &[(&str, &str)] = &[
+    ("1  print integer", "$a0 = integer"),
+    ("2  print float", "$f12 = float"),
+    ("3  print double", "$f12 = double"),
+    ("4  print string", "$a0 = address of a zero-terminated string"),
+    ("5  read integer", "result in $v0"),
+    ("6  read float", "result in $f0"),
+    ("7  read double", "result in $f0"),
+    ("8  read string", "$a0 = buffer, $a1 = size; keeps the newline if it fits"),
+    ("9  sbrk", "$a0 = bytes to allocate on the heap; address in $v0"),
+    ("10 exit", "end the program"),
+    ("11 print character", "$a0 = character"),
+    ("12 read character", "result in $v0"),
+    ("13 open file", "$a0 = file name, $a1 = 0 read / 1 write / 9 append; descriptor in $v0 (-1 on error)"),
+    ("14 read file", "$a0 = descriptor, $a1 = buffer, $a2 = max bytes; count in $v0"),
+    ("15 write file", "$a0 = descriptor, $a1 = buffer, $a2 = bytes; count in $v0"),
+    ("16 close file", "$a0 = descriptor"),
+    ("17 exit with code", "$a0 = exit code"),
+    ("30 system time", "milliseconds since 1970: low word in $a0, high in $a1"),
+    ("32 sleep", "$a0 = milliseconds"),
+    ("34 print hex", "$a0 = integer, printed as 0x00000000"),
+    ("35 print binary", "$a0 = integer, 32 binary digits"),
+    ("36 print unsigned", "$a0 = integer"),
+    ("40 set seed", "$a0 = generator id, $a1 = seed (same numbers as MARS)"),
+    ("41 random int", "$a0 = generator id; result in $a0"),
+    ("42 random int range", "$a0 = generator id, $a1 = upper bound (exclusive); result in $a0"),
+    ("43 random float", "$a0 = generator id; result in $f0, in [0, 1)"),
+    ("44 random double", "$a0 = generator id; result in $f0, in [0, 1)"),
+];
+
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("F3", "Assemble"),
+    ("F5", "Go"),
+    ("F7", "Step"),
+    ("F8", "Backstep"),
+    ("F9", "Pause"),
+    ("F11", "Stop"),
+    ("F12", "Reset"),
+    ("⌘N / ⌘O", "New file / Open file (Ctrl on Windows and Linux)"),
+    ("⌘S / ⇧⌘S", "Save / Save As"),
+];

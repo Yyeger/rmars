@@ -3,13 +3,27 @@ use rmars::cpu::Cpu;
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: rmars [--dump] [--regs] [--steps N] <file.asm>
+#[cfg(feature = "gui")]
+mod gui;
+
+const USAGE: &str = "usage: rmars                     open the graphical editor and simulator
+       rmars [options] <file.asm>  assemble and run from the command line
 
   --dump      assemble only; print the text segment as hex words
   --regs      print the registers when the program ends
   --steps N   stop after N instructions";
 
 fn main() -> ExitCode {
+    #[cfg(feature = "gui")]
+    if std::env::args().len() == 1 {
+        return match gui::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rmars: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (mut dump, mut regs, mut steps, mut file) = (false, false, u64::MAX, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
