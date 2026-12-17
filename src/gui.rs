@@ -10,7 +10,8 @@ use egui_phosphor::regular as icon;
 use rmars::asm::{self, DATA_BASE, Program, REG_NAMES, TEXT_BASE};
 use rmars::cpu::Cpu;
 use rmars::disasm::disasm;
-use std::collections::{BTreeSet, VecDeque};
+use rmars::explain::{explain, fields};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -107,7 +108,21 @@ struct Sim {
     steps: u64,
     changed: Vec<usize>, // register indices changed by the last step (see `reg_value`)
     written: Vec<u32>,   // word addresses written by the last step
+    trace: VecDeque<Trace>,
+    /// First label at each address, to name jump targets and memory.
+    names: HashMap<u32, String>,
 }
+
+/// One executed instruction, explained, for the Trace tab.
+struct Trace {
+    step: u64,
+    pc: u32,
+    basic: String,
+    why: String,
+    effects: Vec<String>,
+}
+
+const TRACE_LIMIT: usize = 2000;
 
 impl Sim {
     fn new(prog: Program, source: &str, start_at_main: bool) -> Self {
@@ -117,7 +132,6 @@ impl Sim {
         }
         Sim {
             cpu,
-            prog,
             source: source.lines().map(str::to_string).collect(),
             input: Cursor::new(Vec::new()),
             history: VecDeque::new(),
@@ -127,7 +141,22 @@ impl Sim {
             steps: 0,
             changed: Vec::new(),
             written: Vec::new(),
+            trace: VecDeque::new(),
+            names: {
+                let mut names = HashMap::new();
+                let mut syms: Vec<_> = prog.symbols.iter().collect();
+                syms.sort();
+                for (n, &a) in syms {
+                    names.entry(a).or_insert_with(|| n.clone());
+                }
+                names
+            },
+            prog,
         }
+    }
+
+    fn explain(&self, a: u32) -> String {
+        explain(self.cpu.mem.word(a), a, &self.cpu, &|t| self.names.get(&t).cloned())
     }
 
     fn needs_input(&self) -> bool {
@@ -149,7 +178,9 @@ impl Sim {
     }
 
     /// Runs one instruction; returns a message when the program stops.
-    fn step(&mut self, out: &mut Vec<u8>) -> Option<String> {
+    fn step(&mut self, out: &mut Vec<u8>, trace: bool) -> Option<String> {
+        let pc = self.cpu.pc;
+        let why = (trace && pc < self.prog.text_end).then(|| (disasm(self.cpu.mem.word(pc), pc), self.explain(pc)));
         let c = &self.cpu;
         let mut snap = Snap {
             regs: c.regs,
@@ -175,17 +206,50 @@ impl Sim {
         let after = self.regs_snapshot();
         self.changed = (0..after.len()).filter(|&k| before[k] != after[k] && k != PC).collect();
         let msg = match r {
-            Ok(None) => return None,
-            Ok(Some(_)) if dropped_off => "-- program is finished running (dropped off bottom) --".to_string(),
-            Ok(Some(0)) => "-- program is finished running --".to_string(),
-            Ok(Some(code)) => format!("-- program is finished running (exit code {code}) --"),
+            Ok(None) => None,
+            Ok(Some(_)) if dropped_off => Some("-- program is finished running (dropped off bottom) --".to_string()),
+            Ok(Some(0)) => Some("-- program is finished running --".to_string()),
+            Ok(Some(code)) => Some(format!("-- program is finished running (exit code {code}) --")),
             Err(f) => {
                 let line = self.prog.lines.get(&f.pc).map_or(String::new(), |l| format!(" line {l}"));
-                format!("Error{line}: Runtime exception at 0x{:08x}: {}", f.pc, f.msg)
+                Some(format!("Error{line}: Runtime exception at 0x{:08x}: {}", f.pc, f.msg))
             }
         };
+        if let Some((basic, why)) = why {
+            let mut effects: Vec<String> = self
+                .changed
+                .iter()
+                .map(|&k| match k {
+                    0..32 => format!("${}: {} → {}", REG_NAMES[k], readable(before[k]), readable(after[k])),
+                    32..=34 => format!("{}: 0x{:08x} → 0x{:08x}", ["pc", "hi", "lo"][k - 32], before[k], after[k]),
+                    _ => format!("$f{}: 0x{:08x} → 0x{:08x}", k - REG_ROWS, before[k], after[k]),
+                })
+                .collect();
+            let writes = &self.history.back().unwrap().writes;
+            let mut words: Vec<u32> = self.written.clone();
+            words.dedup();
+            for wa in words {
+                let new = self.cpu.mem.word(wa);
+                let mut old = new.to_le_bytes();
+                for &(a, b) in writes.iter().rev() {
+                    if a & !3 == wa {
+                        old[(a & 3) as usize] = b;
+                    }
+                }
+                let name = self.names.get(&wa).map_or(String::new(), |n| format!(" ({n})"));
+                effects.push(format!("memory 0x{wa:08x}{name}: 0x{:08x} → 0x{new:08x}", u32::from_le_bytes(old)));
+            }
+            if let Some(m) = msg.as_ref().filter(|m| m.starts_with("Error")) {
+                effects.push(m.clone());
+            }
+            self.trace.push_back(Trace { step: self.steps, pc, basic, why, effects });
+            if self.trace.len() > TRACE_LIMIT {
+                self.trace.pop_front();
+            }
+        }
+        msg.as_ref()?;
         self.state = State::Done;
-        Some(msg)
+        msg
     }
 
     fn backstep(&mut self) {
@@ -196,6 +260,9 @@ impl Sim {
             c.mem.set(a, b);
         }
         self.steps -= 1;
+        while self.trace.back().is_some_and(|t| t.step > self.steps) {
+            self.trace.pop_back();
+        }
         self.state = State::Paused;
         self.changed.clear();
         self.written = s.writes.iter().map(|w| w.0 & !3).collect();
@@ -238,6 +305,7 @@ enum Tab {
 enum Bottom {
     Messages,
     RunIo,
+    Trace,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum RegTab {
@@ -310,6 +378,7 @@ struct App {
     shown_pc: u32,
     scroll_text_to: Option<u32>,
     window_title: String,
+    show_encoding: bool,
     jump_line: Option<usize>,
     error_lines: BTreeSet<usize>,
     bitmap: Bitmap,
@@ -349,6 +418,7 @@ impl Default for App {
             shown_pc: 0,
             scroll_text_to: None,
             window_title: String::new(),
+            show_encoding: true,
             jump_line: None,
             error_lines: BTreeSet::new(),
             bitmap: Bitmap { open: false, unit: 8, width: 512, height: 256, base: DATA_BASE, texture: None },
@@ -507,7 +577,7 @@ impl App {
                 break;
             }
             s.leaving_breakpoint = false;
-            if let Some(m) = s.step(&mut out) {
+            if let Some(m) = s.step(&mut out, n == 1 || self.speed < MAX_SPEED) {
                 msg = Some(m);
                 break;
             }
@@ -940,6 +1010,8 @@ impl App {
             ui.label("Assemble the program first (F3).");
             return;
         }
+        self.explain_card(ui);
+        ui.add_space(8.0);
         let h = ui.available_height();
         egui::Panel::top("text_segment")
             .frame(egui::Frame::NONE)
@@ -1012,7 +1084,12 @@ impl App {
                         ui.label(RichText::new(fmt_val(w, hex_val)).monospace().weak());
                     });
                     row.col(|ui| {
-                        ui.monospace(disasm(w, a));
+                        let r = ui.add(egui::Label::new(RichText::new(disasm(w, a)).monospace()).sense(egui::Sense::hover()));
+                        if a == pc {
+                            r.on_hover_text(s.explain(a));
+                        } else if let Some(d) = describe(&disasm(w, a)) {
+                            r.on_hover_text(d);
+                        }
                     });
                     row.col(|ui| {
                         let line = s.prog.lines.get(&a).copied();
@@ -1350,11 +1427,18 @@ impl App {
         ui.horizontal(|ui| {
             tab(ui, &mut self.bottom, Bottom::Messages, &format!("{} Messages", icon::CHAT_TEXT));
             tab(ui, &mut self.bottom, Bottom::RunIo, &format!("{} Run I/O", icon::TERMINAL_WINDOW));
+            tab(ui, &mut self.bottom, Bottom::Trace, &format!("{} Trace", icon::LIST_BULLETS))
+                .on_hover_text("Every executed instruction, explained, with what it changed.");
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(egui::Button::new(format!("{} Clear", icon::BROOM)).frame(false)).clicked() {
                     match self.bottom {
                         Bottom::Messages => self.messages.clear(),
                         Bottom::RunIo => self.run_io.clear(),
+                        Bottom::Trace => {
+                            if let Some(s) = &mut self.sim {
+                                s.trace.clear();
+                            }
+                        }
                     }
                 }
             });
@@ -1388,6 +1472,9 @@ impl App {
                     self.tab = Tab::Edit;
                     self.jump_line = Some(l);
                 }
+            }
+            Bottom::Trace => {
+                well.show(ui, |ui| self.trace_view(ui));
             }
             Bottom::RunIo => {
                 let waiting = self.state() == Some(State::Input);
@@ -1434,6 +1521,91 @@ impl App {
                 });
             }
         }
+    }
+
+    // ---------------------------------------------------------- explanations
+
+    /// What the next instruction will do: source context, plain-language effect, encoding.
+    fn explain_card(&mut self, ui: &mut Ui) {
+        let s = self.sim.as_ref().unwrap();
+        let pc = s.cpu.pc;
+        let frame = egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .corner_radius(8)
+            .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.5)))
+            .inner_margin(egui::Margin::symmetric(12, 10));
+        let mut show_encoding = self.show_encoding;
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if s.state == State::Done || !(TEXT_BASE..s.prog.text_end).contains(&pc) {
+                ui.label(RichText::new("The program has finished.").strong());
+                ui.label(RichText::new("Reset (F12) runs it again from the start; Back (F8) walks backwards through what it did. The Trace tab below lists every step.").weak());
+                return;
+            }
+            let w = s.cpu.mem.word(pc);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("NEXT INSTRUCTION").small().strong().color(ACCENT));
+                ui.label(RichText::new(format!("0x{pc:08x}")).monospace().weak());
+                ui.label(RichText::new(disasm(w, pc)).monospace().strong());
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.checkbox(&mut show_encoding, "Encoding")
+                        .on_hover_text("Show how the 32 bits of this instruction are split into fields.");
+                });
+            });
+            if let Some(&line) = s.prog.lines.get(&pc) {
+                let src = s.source.get(line - 1).map_or("", |t| t.split('#').next().unwrap_or("").trim());
+                let words: Vec<u32> = (TEXT_BASE..s.prog.text_end).step_by(4).filter(|a| s.prog.lines.get(a) == Some(&line)).collect();
+                let context = if words.len() > 1 {
+                    let k = words.iter().position(|&a| a == pc).unwrap_or(0) + 1;
+                    format!(
+                        "Line {line}: {src}  —  a pseudo-instruction: the assembler turned it into {} basic instructions; this is number {k}.",
+                        words.len()
+                    )
+                } else {
+                    format!("Line {line}: {src}")
+                };
+                ui.label(RichText::new(context).weak());
+            }
+            ui.add_space(2.0);
+            ui.label(RichText::new(s.explain(pc)).size(15.0));
+            if show_encoding {
+                ui.add_space(6.0);
+                encoding(ui, w, pc);
+            }
+        });
+        self.show_encoding = show_encoding;
+    }
+
+    fn trace_view(&mut self, ui: &mut Ui) {
+        let Some(s) = &self.sim else {
+            ui.label(RichText::new("Assemble and step through a program to see each instruction explained here.").weak());
+            return;
+        };
+        if s.trace.is_empty() {
+            ui.label(
+                RichText::new("Step (F7) or Run below max speed: every instruction executed is listed here with an explanation and what it changed. Back (F8) removes the last one.")
+                    .weak(),
+            );
+            return;
+        }
+        // ponytail: draws the last 300 entries (rows wrap, so no virtual scrolling); older ones are kept for Back
+        let shown = s.trace.len().saturating_sub(300)..s.trace.len();
+        egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(
+            ui,
+            |ui| {
+                for t in s.trace.range(shown) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("#{}", t.step)).monospace().weak());
+                        ui.label(RichText::new(format!("0x{:08x}", t.pc)).monospace().weak());
+                        ui.label(RichText::new(&t.basic).monospace().strong());
+                    });
+                    ui.label(&t.why);
+                    let effects = if t.effects.is_empty() { "no register or memory changed".to_string() } else { t.effects.join("   ·   ") };
+                    ui.label(RichText::new(format!("→ {effects}")).monospace().color(ACCENT));
+                    ui.separator();
+                }
+            },
+        );
     }
 
     // ---------------------------------------------------------- tools
@@ -1590,6 +1762,51 @@ fn tab<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, value: T, label: &str)
     r
 }
 
+/// Draws the instruction word split into its format fields, one coloured box per field.
+fn encoding(ui: &mut Ui, w: u32, pc: u32) {
+    let (format, fs) = fields(w, pc);
+    let palette = [
+        Color32::from_rgb(222, 96, 58),
+        Color32::from_rgb(90, 160, 230),
+        Color32::from_rgb(110, 190, 120),
+        Color32::from_rgb(200, 140, 230),
+        Color32::from_rgb(230, 180, 70),
+        Color32::from_rgb(120, 200, 200),
+    ];
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{format}-format")).small().strong())
+            .on_hover_text(match format {
+                "R" => "R-format: three registers. op = 0 says \"look at funct\", which picks the operation.",
+                "I" => "I-format: two registers and a 16-bit immediate (a constant, an address offset or a branch offset in words).",
+                "J" => "J-format: a 26-bit target; the CPU shifts it left by 2 and keeps the top 4 bits of pc.",
+                _ => "Coprocessor 1 (floating point) format: fmt picks single/double, funct picks the operation.",
+            });
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (k, f) in fs.iter().enumerate() {
+            let c = palette[k % palette.len()];
+            egui::Frame::new()
+                .fill(c.gamma_multiply(0.12))
+                .stroke(egui::Stroke::new(1.0, c.gamma_multiply(0.6)))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(5, 3))
+                .show(ui, |ui| {
+                    ui.set_width((f.width as f32 * 7.6).max(52.0));
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(format!("{} ({})", f.name, f.width)).small().color(c));
+                        ui.label(RichText::new(format!("{:0width$b}", f.bits, width = f.width as usize)).monospace().size(12.0));
+                        ui.label(RichText::new(&f.meaning).small());
+                    });
+                });
+        }
+    });
+}
+
+/// The Help description of an instruction, by its mnemonic.
+fn describe(basic: &str) -> Option<String> {
+    let m = basic.split_whitespace().next()?;
+    INSTRUCTIONS.iter().find(|(syntax, _)| syntax.split_whitespace().next() == Some(m)).map(|(syntax, d)| format!("{syntax}\n{d}"))
+}
+
 fn section(ui: &mut Ui, title: &str, hint: &str) {
     ui.label(RichText::new(title.to_uppercase()).small().strong().color(ui.visuals().weak_text_color()))
         .on_hover_text(hint);
@@ -1598,6 +1815,11 @@ fn section(ui: &mut Ui, title: &str, hint: &str) {
 /// Enter in a single-line field (built with `.return_key(None)` so it keeps focus).
 fn enter(ui: &Ui, r: &egui::Response) -> bool {
     r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+/// Small numbers in decimal, addresses and bit patterns in hex.
+fn readable(v: u32) -> String {
+    if (v as i32).unsigned_abs() < 100_000 { (v as i32).to_string() } else { format!("0x{v:08x}") }
 }
 
 fn fmt_addr(a: u32, hex: bool) -> String {
@@ -1718,6 +1940,14 @@ const OVERVIEW: &[(&str, &str)] = &[
     (
         "Edit tab",
         "A code editor with line numbers and syntax colours. Lines with assembly errors have red line numbers. Files can also be opened by dropping them on the window.",
+    ),
+    (
+        "Next instruction card",
+        "At the top of the Execute tab. It says in plain words what the next instruction will do, with the current values (\"$t2 = $t0 + $t1 = 5 + 3 = 8\", \"5 == 3 is false, so the branch is not taken\"), which source line it comes from, and whether it is one of several basic instructions a pseudo-instruction was expanded into. With Encoding ticked it also shows how the 32 bits are split into fields (R, I or J format). Hover a Basic instruction in the Text Segment for its description.",
+    ),
+    (
+        "Trace",
+        "The Trace tab at the bottom lists every executed instruction with its explanation and what it actually changed (registers and memory, old → new). It records when you Step or Run below max speed; Back removes entries as it undoes them.",
     ),
     (
         "Execute tab: Text Segment",

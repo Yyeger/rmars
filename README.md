@@ -16,6 +16,12 @@ Hello, MIPS!
 
 ## The IDE
 
+- **Next instruction card**: before each step it explains in plain words what the
+  instruction will do with the current values (`$t2 = $t0 + $t1 = 5 + 3 = 8`, `5 == 3 is
+  false, so the branch is not taken`, `print the string at $a0: "Hello"`), names the source
+  line and the pseudo-instruction it came from, and shows the R/I/J encoding as bit fields.
+- **Trace**: every executed instruction with its explanation and what it changed
+  (registers and memory, old → new). Back removes entries as it undoes them.
 - **Edit**: code editor with line numbers and syntax colours. Assembly errors are listed
   under Messages; click one to jump to its line. Files can be dropped on the window.
 - **Execute**: the Text Segment (breakpoints, address, machine code, real instruction,
