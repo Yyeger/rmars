@@ -1482,7 +1482,12 @@ impl App {
             self.reg_edit = None;
             if k != usize::MAX {
                 match parse_num(&text) {
-                    Some(v) => set_reg(&mut s.cpu, k, v),
+                    Some(v) => {
+                        set_reg(&mut s.cpu, k, v);
+                        if let Some(l) = reg_loc(k) {
+                            s.writer.insert(l, BY_HAND);
+                        }
+                    }
                     None => self.messages.push(Msg { text: format!("\"{text}\" is not a number"), line: None, error: true }),
                 }
             }
@@ -1504,6 +1509,7 @@ impl App {
                 let mut on = s.cpu.fcc >> cc & 1 == 1;
                 if ui.add_enabled(editable, egui::Checkbox::new(&mut on, cc.to_string())).changed() {
                     s.cpu.fcc ^= 1 << cc;
+                    s.writer.insert(Loc::Fcc, BY_HAND);
                 }
             }
         });
@@ -1987,9 +1993,13 @@ fn reg_loc(k: usize) -> Option<Loc> {
 }
 
 /// One line saying which step last wrote `l`.
+/// In `Sim::writer`: the value was edited by hand rather than written by a step.
+const BY_HAND: u64 = u64::MAX;
+
 fn origin_line(s: &Sim, l: Loc) -> String {
     match s.writer.get(&l) {
         None => "Not written yet: initial value".into(),
+        Some(&BY_HAND) => "Edited by hand".into(),
         Some(&n) => match s.snap(n) {
             Some(snap) => {
                 let line = s.prog.lines.get(&snap.pc).map_or(String::new(), |l| format!("line {l}, "));
@@ -2006,6 +2016,10 @@ fn origin_tree(ui: &mut Ui, s: &Sim, l: Loc, by: Option<u64>, depth: usize, goto
         ui.label(RichText::new(format!("{l}: initial value")).monospace().weak());
         return;
     };
+    if n == BY_HAND {
+        ui.label(RichText::new(format!("{l}: edited by hand")).monospace().weak());
+        return;
+    }
     let Some(snap) = s.snap(n) else {
         ui.label(RichText::new(format!("{l} ← step {n} (older than the kept history)")).monospace().weak());
         return;
@@ -2372,6 +2386,81 @@ const SHORTCUTS: &[(&str, &str)] = &[
 mod tests {
     use super::*;
 
+    /// Mnemonic, wires that must be lit, wires that must not, values on wires, control signals.
+    type Case = (&'static str, &'static [&'static str], &'static [&'static str], &'static [(&'static str, &'static str)], &'static str);
+
+    /// Steps once per case and checks what the datapath shows.
+    fn check(s: &mut Sim, cases: &[Case]) {
+        let mut out = Vec::new();
+        for (m, lit, unlit, values, sig) in cases {
+            s.step(&mut out);
+            let v = s.datapath_view().unwrap();
+            let r = datapath::route(&v);
+            let at = format!("step {} ({m})", s.steps);
+            assert_eq!(v.flow.mnemonic, *m, "{at}");
+            for w in *lit {
+                assert!(r.contains(w), "{at}: {w} should be lit, lit = {r:?}");
+            }
+            for w in *unlit {
+                assert!(!r.contains(w), "{at}: {w} should not be lit");
+            }
+            for (w, want) in *values {
+                assert_eq!(datapath::value(w, &v).as_deref(), Some(*want), "{at}: value on {w}");
+            }
+            if !sig.is_empty() {
+                assert_eq!(rmars::flow::signals(&v.flow).join(" "), *sig, "{at}: signals");
+            }
+        }
+    }
+
+    /// The less common routes: link on a branch, madd, unaligned loads, the FP unit.
+    #[test]
+    fn datapath_less_common_instructions() {
+        let src = "
+                .data
+        x:      .word 0x11223344, 0x55667788
+                .text
+                li   $t0, -2
+                li   $t1, 3
+                bltzal $t0, g
+                nop
+        g:      madd $t0, $t1
+                la   $s0, x
+                lwl  $t2, 4($s0)
+                lwr  $t2, 1($s0)
+                mtc1 $t1, $f4
+                cvt.s.w $f4, $f4
+                c.lt.s $f4, $f4
+                bc1t g
+                mfc1 $t3, $f4
+                mov.s $f12, $f4
+                li   $v0, 2
+                syscall
+        ";
+        let mut s = Sim::new(asm::assemble(src, "t").unwrap(), src, false);
+        let cases: &[Case] = &[
+            ("addiu", &[], &[], &[("wb", "-2")], ""),
+            ("addiu", &[], &[], &[("wb", "3")], ""),
+            ("bltzal", &["rs", "d1", "zero", "taken", "pc4_wb", "wb", "regdst_wr"], &["rt", "d2", "alusrc_alu"], &[("regdst_wr", "$ra"), ("wb", "0x0040000c"), ("next", "0x00400010")], "$ra 0 PC+4 1 0 0 1 0 01"),
+            ("madd", &["hilo", "d1", "d2"], &["wb", "alu_wb"], &[("hilo", "hi -1 · lo -6")], "X 0 X 0 0 0 0 0 10"),
+            ("lui", &[], &[], &[], ""),
+            ("ori", &[], &[], &[], ""),
+            ("lwl", &["alu_dm", "dm_wb", "wb", "rt_dst"], &["d2_dm"], &[("alu_dm", "0x10010004")], "0 1 1 1 1 0 0 0 00"),
+            ("lwr", &["alu_dm", "dm_wb", "wb"], &["d2_dm"], &[("alu_dm", "0x10010001")], ""),
+            ("mtc1", &["rf_cop", "cop"], &["wb"], &[], ""),
+            ("cvt.s.w", &["cop"], &["rf_cop", "wb"], &[], ""),
+            ("c.lt.s", &["cop"], &["rf_cop", "rs", "wb"], &[], "X X X 0 0 0 0 0 XX"),
+            ("bc1t", &["cop", "badd", "ext_sh"], &["rs", "d1", "zero", "taken"], &[("zero", "not taken")], "X 0 X 0 0 0 1 0 01"),
+            ("mfc1", &["rf_cop", "cop"], &["alu_wb"], &[], "X X X 1 0 0 0 0 XX"),
+            ("mov.s", &["cop"], &["rf_cop"], &[], ""),
+            ("addiu", &[], &[], &[], ""),
+            ("syscall", &["rf_os", "cop"], &["os_wb", "wb"], &[], ""),
+        ];
+        check(&mut s, cases);
+        assert_eq!(s.cpu.regs[10], 0x8811_2233, "lwl + lwr load the unaligned word at address 1");
+        assert_eq!(s.cpu.regs[11], 3.0f32.to_bits(), "mfc1 reads the converted float");
+    }
+
     /// Runs one instruction of each kind and checks, for every step, the mnemonic, the wires
     /// that must and must not light up, the values on some wires and the control signals.
     #[test]
@@ -2406,7 +2495,6 @@ mod tests {
         ";
         let mut s = Sim::new(asm::assemble(src, "t").unwrap(), src, false);
         s.input = Cursor::new(b"42\n".to_vec());
-        type Case = (&'static str, &'static [&'static str], &'static [&'static str], &'static [(&'static str, &'static str)], &'static str);
         let cases: &[Case] = &[
             ("addiu", &["rs", "imm", "ext_mux", "alusrc_alu", "rt_dst", "alu_wb", "wb", "regdst_wr"], &["rd", "d2", "alu_dm", "dm_wb"], &[("wb", "5"), ("regdst_wr", "$t0"), ("alusrc_alu", "5")], "0 1 0 1 0 0 0 0 00"),
             ("addiu", &[], &[], &[("wb", "3")], ""),
@@ -2432,26 +2520,7 @@ mod tests {
             ("j", &["target"], &["pc4_wb", "wb", "rs"], &[], "X X X 0 0 0 0 1 XX"),
             ("nop", &[], &["rs", "rt", "wb", "alu_wb"], &[], ""),
         ];
-        let mut out = Vec::new();
-        for (k, (m, lit, unlit, values, sig)) in cases.iter().enumerate() {
-            s.step(&mut out);
-            let v = s.datapath_view().unwrap();
-            let r = datapath::route(&v);
-            let at = format!("step {} ({m})", k + 1);
-            assert_eq!(v.flow.mnemonic, *m, "{at}");
-            for w in *lit {
-                assert!(r.contains(w), "{at}: {w} should be lit, lit = {r:?}");
-            }
-            for w in *unlit {
-                assert!(!r.contains(w), "{at}: {w} should not be lit");
-            }
-            for (w, want) in *values {
-                assert_eq!(datapath::value(w, &v).as_deref(), Some(*want), "{at}: value on {w}");
-            }
-            if !sig.is_empty() {
-                assert_eq!(rmars::flow::signals(&v.flow).join(" "), *sig, "{at}: signals");
-            }
-        }
+        check(&mut s, cases);
         // Provenance: $t2 comes from the add (step 3), which read $t0 and $t1 from steps 1 and 2.
         assert_eq!(s.writer.get(&Loc::Reg(10)), Some(&3));
         assert_eq!(s.snap(3).unwrap().reads, vec![(Loc::Reg(8), Some(1)), (Loc::Reg(9), Some(2))]);
@@ -2459,6 +2528,10 @@ mod tests {
         assert_eq!(s.writer.get(&Loc::Mem(0x1001_0004)), Some(&9));
         assert!(s.snap(9).unwrap().effects.contains(&(Loc::Mem(0x1001_0004), 0, 8)));
         assert_eq!(s.writer.get(&Loc::Reg(2)), Some(&21));
+        // A value edited by hand says so.
+        s.writer.insert(Loc::Reg(10), BY_HAND);
+        assert_eq!(origin_line(&s, Loc::Reg(10)), "Edited by hand");
+        s.writer.insert(Loc::Reg(10), 3);
         // Back all the way restores registers, memory and the provenance map.
         while !s.history.is_empty() {
             s.backstep();
