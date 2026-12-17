@@ -9,8 +9,10 @@ use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
 use rmars::asm::{self, DATA_BASE, Program, REG_NAMES, TEXT_BASE};
 use rmars::cpu::Cpu;
+use crate::datapath;
 use rmars::disasm::disasm;
-use std::collections::{BTreeSet, VecDeque};
+use rmars::flow::{Flow, Kind, Loc, flow, live};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -91,6 +93,13 @@ struct Snap {
     fcc: u8,
     heap: u32,
     writes: Vec<(u32, u8)>,
+    kind: Kind,
+    /// What the step read, with the step that had last written each (None: never written).
+    reads: Vec<(Loc, Option<u64>)>,
+    /// What the step wrote, with the step that had written it before (restored by Back).
+    wrote: Vec<(Loc, Option<u64>)>,
+    /// Values that changed: location, old, new.
+    effects: Vec<(Loc, u32, u32)>,
 }
 
 struct Sim {
@@ -107,6 +116,8 @@ struct Sim {
     steps: u64,
     changed: Vec<usize>, // register indices changed by the last step (see `reg_value`)
     written: Vec<u32>,   // word addresses written by the last step
+    /// The step that last wrote each location, for "where does this value come from".
+    writer: HashMap<Loc, u64>,
 }
 
 impl Sim {
@@ -127,7 +138,18 @@ impl Sim {
             steps: 0,
             changed: Vec::new(),
             written: Vec::new(),
+            writer: HashMap::new(),
         }
+    }
+
+    /// The history entry of step `n` (1-based), if it is still kept.
+    fn snap(&self, n: u64) -> Option<&Snap> {
+        let first = self.steps + 1 - self.history.len() as u64;
+        self.history.get(n.checked_sub(first)? as usize)
+    }
+
+    fn label_at(&self, a: u32) -> Option<String> {
+        self.prog.symbols.iter().filter(|(_, v)| **v == a).map(|(k, _)| k.clone()).min()
     }
 
     fn needs_input(&self) -> bool {
@@ -151,6 +173,8 @@ impl Sim {
     /// Runs one instruction; returns a message when the program stops.
     fn step(&mut self, out: &mut Vec<u8>) -> Option<String> {
         let c = &self.cpu;
+        // ponytail: decodes every step (disasm allocates), cache per address if Run gets slow
+        let fl = flow(if c.pc < self.prog.text_end { c.mem.word(c.pc) } else { 0 }, c);
         let mut snap = Snap {
             regs: c.regs,
             hi: c.hi,
@@ -160,6 +184,10 @@ impl Sim {
             fcc: c.fcc,
             heap: c.heap,
             writes: Vec::new(),
+            kind: fl.kind,
+            reads: Vec::new(),
+            wrote: Vec::new(),
+            effects: Vec::new(),
         };
         let before = self.regs_snapshot();
         let dropped_off = c.pc == self.prog.text_end;
@@ -167,13 +195,38 @@ impl Sim {
         let r = self.cpu.step(&mut self.input, out);
         snap.writes = self.cpu.journal.take().unwrap_or_default();
         self.written = snap.writes.iter().map(|w| w.0 & !3).collect();
+        self.written.sort_unstable();
+        self.written.dedup();
+        self.steps += 1;
+        let after = self.regs_snapshot();
+        self.changed = (0..after.len()).filter(|&k| before[k] != after[k] && k != PC).collect();
+        // Provenance and effects.
+        snap.reads = fl.reads.iter().map(|&l| (l, self.writer.get(&l).copied())).collect();
+        if r.is_ok() {
+            let mems = self.written.iter().map(|&a| Loc::Mem(a));
+            let locs: Vec<Loc> = fl.writes.iter().copied().filter(|l| !matches!(l, Loc::Mem(_))).chain(mems).collect();
+            snap.wrote = locs.into_iter().map(|l| (l, self.writer.insert(l, self.steps))).collect();
+        }
+        snap.effects = self
+            .changed
+            .iter()
+            .filter_map(|&k| Some((reg_loc(k)?, before[k], after[k])))
+            .collect();
+        if snap.fcc != self.cpu.fcc {
+            snap.effects.push((Loc::Fcc, snap.fcc as u32, self.cpu.fcc as u32));
+        }
+        for &wa in &self.written {
+            let new = self.cpu.mem.word(wa);
+            let mut old = new.to_le_bytes();
+            for &(a, b) in snap.writes.iter().rev().filter(|w| w.0 & !3 == wa) {
+                old[(a & 3) as usize] = b;
+            }
+            snap.effects.push((Loc::Mem(wa), u32::from_le_bytes(old), new));
+        }
         self.history.push_back(snap);
         if self.history.len() > HISTORY {
             self.history.pop_front();
         }
-        self.steps += 1;
-        let after = self.regs_snapshot();
-        self.changed = (0..after.len()).filter(|&k| before[k] != after[k] && k != PC).collect();
         let msg = match r {
             Ok(None) => return None,
             Ok(Some(_)) if dropped_off => "-- program is finished running (dropped off bottom) --".to_string(),
@@ -195,11 +248,64 @@ impl Sim {
         for &(a, b) in s.writes.iter().rev() {
             c.mem.set(a, b);
         }
+        for &(l, prev) in &s.wrote {
+            match prev {
+                Some(n) => self.writer.insert(l, n),
+                None => self.writer.remove(&l),
+            };
+        }
         self.steps -= 1;
         self.state = State::Paused;
         self.changed.clear();
         self.written = s.writes.iter().map(|w| w.0 & !3).collect();
     }
+
+    /// The last executed step as the datapath shows it.
+    fn datapath_view(&self) -> Option<datapath::View> {
+        let s = self.history.back()?;
+        let c = &self.cpu;
+        let w = c.mem.word(s.pc);
+        let (a, b) = (s.regs[(w >> 21) as usize & 31], s.regs[(w >> 16) as usize & 31]);
+        let wb = s.wrote.iter().find_map(|&(l, _)| match l {
+            Loc::Reg(r) => Some((r, c.regs[r as usize])),
+            _ => None,
+        });
+        let ea = a.wrapping_add(w as u16 as i16 as i32 as u32);
+        let alu = match s.kind {
+            Kind::Load | Kind::Store => Some(ea),
+            Kind::Alu | Kind::Shift | Kind::Imm | Kind::Lui => wb.map(|x| x.1),
+            Kind::Branch => Some(a.wrapping_sub(b)),
+            _ => None,
+        };
+        let mem = match s.kind {
+            Kind::Load => wb.map(|x| x.1).or_else(|| s.wrote.first().map(|&(l, _)| loc_value(c, l))),
+            Kind::Store => Some(b),
+            _ => None,
+        };
+        let flow = Flow {
+            kind: s.kind,
+            mnemonic: disasm(w, s.pc).split_whitespace().next().unwrap_or("").to_string(),
+            reads: s.reads.iter().map(|r| r.0).collect(),
+            writes: s.wrote.iter().map(|r| r.0).collect(),
+        };
+        Some(datapath::View { pc: s.pc, w, flow, a, b, alu, mem, wb, next: c.pc })
+    }
+}
+
+fn loc_value(c: &Cpu, l: Loc) -> u32 {
+    match l {
+        Loc::Reg(r) => c.regs[r as usize],
+        Loc::Hi => c.hi,
+        Loc::Lo => c.lo,
+        Loc::F(r) => c.f[r as usize],
+        Loc::Fcc => c.fcc as u32,
+        Loc::Mem(a) => c.mem.word(a),
+    }
+}
+
+/// Small numbers in decimal, addresses and bit patterns in hex.
+fn readable(v: u32) -> String {
+    if (v as i32).unsigned_abs() < 100_000 { (v as i32).to_string() } else { format!("0x{v:08x}") }
 }
 
 /// Register table rows: 32 general registers, then pc, hi, lo; FP registers follow at 35.
@@ -233,11 +339,13 @@ fn set_reg(c: &mut Cpu, k: usize, v: u32) {
 enum Tab {
     Edit,
     Execute,
+    Datapath,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Bottom {
     Messages,
     RunIo,
+    Trace,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum RegTab {
@@ -310,6 +418,10 @@ struct App {
     shown_pc: u32,
     scroll_text_to: Option<u32>,
     window_title: String,
+    /// Datapath animation: the step it shows and when it started.
+    anim: (u64, Instant),
+    /// Location whose history is shown in the "where from" window.
+    origin: Option<Loc>,
     jump_line: Option<usize>,
     error_lines: BTreeSet<usize>,
     bitmap: Bitmap,
@@ -349,6 +461,8 @@ impl Default for App {
             shown_pc: 0,
             scroll_text_to: None,
             window_title: String::new(),
+            anim: (0, Instant::now()),
+            origin: None,
             jump_line: None,
             error_lines: BTreeSet::new(),
             bitmap: Bitmap { open: false, unit: 8, width: 512, height: 256, base: DATA_BASE, texture: None },
@@ -390,16 +504,21 @@ impl eframe::App for App {
                 ui.add_enabled_ui(has, |ui| {
                     tab(ui, &mut self.tab, Tab::Execute, &format!("{} Execute", icon::CPU))
                         .on_disabled_hover_text("Assemble the program first (F3)");
+                    tab(ui, &mut self.tab, Tab::Datapath, &format!("{} Datapath", icon::FLOW_ARROW))
+                        .on_hover_text("Watch each step travel through the CPU")
+                        .on_disabled_hover_text("Assemble the program first (F3)");
                 });
             });
             ui.add_space(6.0);
             match self.tab {
                 Tab::Edit => self.editor(ui),
                 Tab::Execute => self.execute(ui),
+                Tab::Datapath => self.datapath(ui),
             }
         });
 
         self.bitmap_window(&ctx);
+        self.origin_window(&ctx);
         self.help_window(&ctx);
         self.about_window(&ctx);
         self.confirm_dialog(&ctx);
@@ -1015,7 +1134,9 @@ impl App {
                         let basic = disasm(w, a);
                         let r = ui.add(egui::Label::new(RichText::new(&basic).monospace()).sense(egui::Sense::hover()));
                         let m = basic.split_whitespace().next().unwrap_or("");
-                        if let Some((_, d)) = INSTRUCTIONS.iter().find(|(syn, _)| syn.split_whitespace().next() == Some(m)) {
+                        if a == pc {
+                            r.on_hover_text(live(w, a, &s.cpu, &|t| s.label_at(t)));
+                        } else if let Some((_, d)) = INSTRUCTIONS.iter().find(|(syn, _)| syn.split_whitespace().next() == Some(m)) {
                             r.on_hover_text(*d);
                         }
                     });
@@ -1080,6 +1201,7 @@ impl App {
         let rows = DATA_ROWS.min(((u32::MAX - base) / 32) as usize + 1);
         let (hex_addr, hex_val, ascii) = (self.hex_addr, self.hex_val, self.ascii);
         let highlight = ACCENT.gamma_multiply(0.35);
+        let mut open_origin = None;
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         TableBuilder::new(ui)
             .id_salt(("data", base))
@@ -1114,11 +1236,18 @@ impl App {
                             } else {
                                 fmt_val(s.cpu.mem.word(wa), hex_val)
                             };
-                            ui.monospace(text);
+                            let r = ui.add(egui::Label::new(RichText::new(text).monospace()).sense(egui::Sense::click()));
+                            if s.writer.contains_key(&Loc::Mem(wa))
+                                && r.on_hover_text(format!("{}\nClick: where it comes from", origin_line(s, Loc::Mem(wa)))).clicked() {
+                                    open_origin = Some(Loc::Mem(wa));
+                                }
                         });
                     }
                 });
             });
+        if open_origin.is_some() {
+            self.origin = open_origin;
+        }
     }
 
     fn labels(&mut self, ui: &mut Ui) {
@@ -1200,6 +1329,7 @@ impl App {
         let changed_bg = ACCENT.gamma_multiply(0.3);
         let mut commit = None;
         let mut start_edit = None;
+        let mut open_origin = None;
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         TableBuilder::new(ui)
             .id_salt("regs")
@@ -1269,10 +1399,17 @@ impl App {
                                 }
                             }
                             _ => {
-                                let tip = if editable && k != 0 { "Double-click to edit" } else { "" };
+                                let loc = reg_loc(k);
+                                let mut tip = loc.map_or(String::new(), |l| origin_line(s, l));
+                                if editable && k != 0 {
+                                    tip += "\nClick: where it comes from · double-click: edit";
+                                }
                                 let r = ui.add(egui::Label::new(RichText::new(fmt_val(v, hex)).monospace()).sense(egui::Sense::click()));
-                                if editable && k != 0 && r.on_hover_text(tip).double_clicked() {
+                                let r = r.on_hover_text(tip.trim());
+                                if editable && k != 0 && r.double_clicked() {
                                     start_edit = Some((k, fmt_val(v, hex)));
+                                } else if r.clicked() {
+                                    open_origin = loc;
                                 }
                             }
                         }
@@ -1285,6 +1422,9 @@ impl App {
             });
         if start_edit.is_some() {
             self.reg_edit = start_edit;
+        }
+        if open_origin.is_some() {
+            self.origin = open_origin;
         }
         if let Some((k, text)) = commit {
             self.reg_edit = None;
@@ -1368,11 +1508,14 @@ impl App {
         ui.horizontal(|ui| {
             tab(ui, &mut self.bottom, Bottom::Messages, &format!("{} Messages", icon::CHAT_TEXT));
             tab(ui, &mut self.bottom, Bottom::RunIo, &format!("{} Run I/O", icon::TERMINAL_WINDOW));
+            tab(ui, &mut self.bottom, Bottom::Trace, &format!("{} Trace", icon::LIST_BULLETS))
+                .on_hover_text("The last steps and what each changed. Click one to go back to it.");
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(egui::Button::new(format!("{} Clear", icon::BROOM)).frame(false)).clicked() {
                     match self.bottom {
                         Bottom::Messages => self.messages.clear(),
                         Bottom::RunIo => self.run_io.clear(),
+                        Bottom::Trace => {}
                     }
                 }
             });
@@ -1406,6 +1549,9 @@ impl App {
                     self.tab = Tab::Edit;
                     self.jump_line = Some(l);
                 }
+            }
+            Bottom::Trace => {
+                well.show(ui, |ui| self.trace(ui));
             }
             Bottom::RunIo => {
                 let waiting = self.state() == Some(State::Input);
@@ -1451,6 +1597,150 @@ impl App {
                     }
                 });
             }
+        }
+    }
+
+    // ---------------------------------------------------------- learning views
+
+    fn datapath(&mut self, ui: &mut Ui) {
+        let Some(s) = &self.sim else {
+            ui.label("Assemble the program first (F3).");
+            return;
+        };
+        let view = s.datapath_view();
+        if self.anim.0 != s.steps {
+            self.anim = (s.steps, Instant::now());
+        }
+        let fast = s.state == State::Running && self.speed > 4.0;
+        let progress = if fast { 5.0 } else { (self.anim.1.elapsed().as_secs_f32() / STAGE_SECS).min(5.0) };
+        if progress < 5.0 {
+            ui.ctx().request_repaint();
+        }
+        let mut replay = false;
+        ui.horizontal(|ui| {
+            match &view {
+                Some(v) => {
+                    ui.label(RichText::new(format!("step {}", s.steps)).small().weak());
+                    ui.label(RichText::new(disasm(v.w, v.pc)).monospace().strong());
+                    if let Some(&l) = s.prog.lines.get(&v.pc) {
+                        let src = s.source.get(l - 1).map_or("", |t| t.split('#').next().unwrap_or("").trim());
+                        ui.label(RichText::new(format!("line {l}: {src}")).weak());
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("Step (F7) to watch an instruction travel through the CPU.").weak());
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                replay = ui
+                    .add_enabled(view.is_some(), egui::Button::new(format!("{} Replay", icon::ARROW_COUNTER_CLOCKWISE)))
+                    .on_hover_text("Play the last step again")
+                    .clicked();
+                for (k, name) in datapath::STAGES.iter().enumerate().rev() {
+                    let on = view.is_some() && progress >= k as f32 && (progress < (k + 1) as f32 || progress >= 5.0);
+                    let color = if on && progress < 5.0 { ACCENT } else { ui.visuals().weak_text_color() };
+                    ui.label(RichText::new(*name).small().color(color));
+                }
+            });
+        });
+        if replay {
+            self.anim.1 = Instant::now();
+        }
+        ui.add_space(4.0);
+        let signals_h = 34.0;
+        let size = vec2(ui.available_width(), ui.available_height() - signals_h);
+        ui.allocate_ui(size, |ui| datapath::draw(ui, view.as_ref(), progress));
+        datapath::signals_row(ui, view.as_ref());
+    }
+
+    fn trace(&mut self, ui: &mut Ui) {
+        let Some(s) = &self.sim else {
+            ui.label(RichText::new("Assemble and step through a program to see its history here.").weak());
+            return;
+        };
+        if s.history.is_empty() {
+            ui.label(RichText::new("Each executed instruction appears here with what it changed.").weak());
+            return;
+        }
+        let first = s.steps + 1 - s.history.len() as u64;
+        let mut back_to = None;
+        let height = ui.available_height() - 24.0;
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        TableBuilder::new(ui)
+            .id_salt("trace")
+            .striped(true)
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .min_scrolled_height(0.0)
+            .max_scroll_height(height)
+            .sense(egui::Sense::click())
+            .column(Column::exact(60.0))
+            .column(Column::exact(92.0))
+            .column(Column::exact(210.0))
+            .column(Column::remainder().clip(true))
+            .header(20.0, |mut h| {
+                for t in ["Step", "Address", "Instruction", "Changed"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(t).small().strong());
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(20.0, s.history.len(), |mut row| {
+                    let k = row.index();
+                    let snap = &s.history[k];
+                    let n = first + k as u64;
+                    row.set_selected(n == s.steps);
+                    row.col(|ui| {
+                        ui.label(RichText::new(n.to_string()).monospace().weak());
+                    });
+                    row.col(|ui| {
+                        ui.monospace(format!("0x{:08x}", snap.pc));
+                    });
+                    row.col(|ui| {
+                        ui.monospace(disasm(s.cpu.mem.word(snap.pc), snap.pc));
+                    });
+                    row.col(|ui| {
+                        let text = snap.effects.iter().map(|&(l, a, b)| format!("{l}: {} → {}", readable(a), readable(b))).collect::<Vec<_>>().join("   ");
+                        ui.label(RichText::new(text).monospace().color(ACCENT));
+                    });
+                    if row.response().on_hover_text("Click to go back to right after this step").clicked() {
+                        back_to = Some(n);
+                    }
+                });
+            });
+        if let Some(n) = back_to
+            && let Some(s) = &mut self.sim
+            && s.state != State::Running
+        {
+            while s.steps > n && !s.history.is_empty() {
+                s.backstep();
+            }
+        }
+    }
+
+    /// "Where does this value come from": the chain of steps that produced it.
+    fn origin_window(&mut self, ctx: &egui::Context) {
+        let (Some(loc), Some(s)) = (self.origin, &self.sim) else { return };
+        let mut open = true;
+        let mut goto = None;
+        egui::Window::new(format!("Where {loc} comes from"))
+            .open(&mut open)
+            .default_width(520.0)
+            .default_height(320.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!("{loc} = {}", readable(loc_value(&s.cpu, loc)))).monospace().strong());
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    origin_tree(ui, s, loc, s.writer.get(&loc).copied(), 0, &mut goto);
+                });
+            });
+        if !open {
+            self.origin = None;
+        }
+        if let Some(pc) = goto {
+            self.tab = Tab::Execute;
+            self.scroll_text_to = Some(pc);
         }
     }
 
@@ -1608,6 +1898,66 @@ fn tab<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, value: T, label: &str)
     r
 }
 
+const STAGE_SECS: f32 = 0.22; // datapath animation: time per stage
+
+fn reg_loc(k: usize) -> Option<Loc> {
+    match k {
+        0..32 => Some(Loc::Reg(k as u8)),
+        33 => Some(Loc::Hi),
+        34 => Some(Loc::Lo),
+        32 => None,
+        _ => Some(Loc::F((k - REG_ROWS) as u8)),
+    }
+}
+
+/// One line saying which step last wrote `l`.
+fn origin_line(s: &Sim, l: Loc) -> String {
+    match s.writer.get(&l) {
+        None => "Not written yet: initial value".into(),
+        Some(&n) => match s.snap(n) {
+            Some(snap) => {
+                let line = s.prog.lines.get(&snap.pc).map_or(String::new(), |l| format!("line {l}, "));
+                format!("Set by {line}step {n}: {}", disasm(s.cpu.mem.word(snap.pc), snap.pc))
+            }
+            None => format!("Set by step {n} (older than the kept history)"),
+        },
+    }
+}
+
+/// A node of the provenance tree: `l` as written by step `by`, then what that step read.
+fn origin_tree(ui: &mut Ui, s: &Sim, l: Loc, by: Option<u64>, depth: usize, goto: &mut Option<u32>) {
+    let Some(n) = by else {
+        ui.label(RichText::new(format!("{l}: initial value")).monospace().weak());
+        return;
+    };
+    let Some(snap) = s.snap(n) else {
+        ui.label(RichText::new(format!("{l} ← step {n} (older than the kept history)")).monospace().weak());
+        return;
+    };
+    let value = snap.effects.iter().find(|e| e.0 == l).map_or(String::new(), |e| format!(" = {}", readable(e.2)));
+    let line = s.prog.lines.get(&snap.pc).map_or(String::new(), |l| format!("  · line {l}"));
+    let head = format!("{l}{value}  ←  {}{line}  · step {n}", disasm(s.cpu.mem.word(snap.pc), snap.pc));
+    let id = ui.scope_id().with(("origin", n, format!("{l}")));
+    let reads: Vec<_> = snap.reads.clone();
+    if reads.is_empty() || depth >= 12 {
+        if ui.link(RichText::new(head).monospace()).on_hover_text("Show this instruction").clicked() {
+            *goto = Some(snap.pc);
+        }
+        return;
+    }
+    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, depth < 3)
+        .show_header(ui, |ui| {
+            if ui.link(RichText::new(head).monospace()).on_hover_text("Show this instruction").clicked() {
+                *goto = Some(snap.pc);
+            }
+        })
+        .body(|ui| {
+            for (rl, rby) in reads {
+                origin_tree(ui, s, rl, rby, depth + 1, goto);
+            }
+        });
+}
+
 fn section(ui: &mut Ui, title: &str, hint: &str) {
     ui.label(RichText::new(title.to_uppercase()).small().strong().color(ui.visuals().weak_text_color()))
         .on_hover_text(hint);
@@ -1736,6 +2086,14 @@ const OVERVIEW: &[(&str, &str)] = &[
     (
         "Edit tab",
         "A code editor with line numbers and syntax colours. Lines with assembly errors have red line numbers. Files can also be opened by dropping them on the window.",
+    ),
+    (
+        "Datapath tab",
+        "The single-cycle CPU, with the path of the last executed instruction lit up stage by stage (fetch, decode, execute, memory, write back) and the values on the wires. The row below shows the control signals. Hover a unit for what it does; Replay plays the step again.",
+    ),
+    (
+        "Trace and where a value comes from",
+        "The Trace tab lists the last steps and what each changed; click a row to go back to it. Click a register value (or a memory word that was written) to see the chain of instructions that produced it. Hover the highlighted instruction in the Text Segment for its effect with the current values.",
     ),
     (
         "Execute tab: Text Segment",

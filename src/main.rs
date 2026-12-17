@@ -4,6 +4,8 @@ use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
 #[cfg(feature = "gui")]
+mod datapath;
+#[cfg(feature = "gui")]
 mod gui;
 
 const USAGE: &str = "usage: rmars                     open the graphical editor and simulator

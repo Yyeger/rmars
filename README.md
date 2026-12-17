@@ -22,6 +22,12 @@ Hello, MIPS!
   source line; the next instruction is highlighted), the Data Segment (8 words per row,
   `.data`/heap/`$gp`/`$sp`/`.text`/MMIO or any address, hex, decimal or ASCII; words
   written by the last instruction are highlighted) and the Labels list.
+- **Datapath**: the single-cycle CPU with the path of the last instruction lit up stage
+  by stage, the values on the wires and the control signals (RegDst, ALUSrc, ...).
+- **Trace**: the last 5000 steps and what each changed; click one to go back to it.
+- **Where a value comes from**: click a register or memory word to see the chain of
+  instructions that produced it. Hovering the next instruction shows its effect with the
+  current values (`$t2 = 5 + 3 = 8`, `5 == 3 → not taken`).
 - **Registers** and **Coproc 1**: changed registers are highlighted; double-click a value
   to edit it. Doubles are shown for each even/odd pair, with the eight condition flags.
 - **Run controls**: Assemble (F3), Go (F5), Step (F7), Backstep (F8, undoes memory writes
