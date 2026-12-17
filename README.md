@@ -25,6 +25,11 @@ Hello, MIPS!
 - **Datapath**: the single-cycle CPU with the path of the last instruction lit up stage
   by stage (IF, ID, EX, MEM, WB), the values on the wires and the control signals on the
   units they drive. Hover a wire for its name and value; click a stage to stop there.
+- **Pipeline**: the same run on a classic 5-stage pipeline. A chart with one row per
+  instruction and one column per cycle shows stalls, forwarding and the fetches thrown
+  away after jumps and taken branches, with the cycle count and CPI. Pick a cycle to see
+  what each stage holds, drawn on the datapath in each instruction's colour. Forwarding
+  can be turned off.
 - **Trace**: the last 5000 steps and what each changed; click one to go back to it.
 - **Where a value comes from**: click a register or memory word to see the chain of
   instructions that produced it. Hovering the next instruction shows its effect with the

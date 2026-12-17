@@ -12,6 +12,7 @@ use rmars::cpu::Cpu;
 use crate::datapath;
 use rmars::disasm::disasm;
 use rmars::flow::{Flow, Kind, Loc, flow_named, live, mnemonic};
+use rmars::pipeline;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -175,6 +176,11 @@ impl Sim {
 
     /// Runs one instruction; returns a message when the program stops.
     fn step(&mut self, out: &mut Vec<u8>) -> Option<String> {
+        // Running past the last instruction ends the program; it is not a step to record.
+        if self.cpu.pc == self.prog.text_end {
+            self.state = State::Done;
+            return Some("-- program is finished running (dropped off bottom) --".to_string());
+        }
         let c = &self.cpu;
         let w = if c.pc < self.prog.text_end { c.mem.word(c.pc) } else { 0 };
         let name = match self.names.get(&c.pc) {
@@ -202,7 +208,6 @@ impl Sim {
             effects: Vec::new(),
         };
         let before = self.regs_snapshot();
-        let dropped_off = c.pc == self.prog.text_end;
         self.cpu.journal = Some(Vec::new());
         let r = self.cpu.step(&mut self.input, out);
         snap.writes = self.cpu.journal.take().unwrap_or_default();
@@ -241,7 +246,6 @@ impl Sim {
         }
         let msg = match r {
             Ok(None) => return None,
-            Ok(Some(_)) if dropped_off => "-- program is finished running (dropped off bottom) --".to_string(),
             Ok(Some(0)) => "-- program is finished running --".to_string(),
             Ok(Some(code)) => format!("-- program is finished running (exit code {code}) --"),
             Err(f) => {
@@ -273,13 +277,36 @@ impl Sim {
     }
 
     /// The last executed step as the datapath shows it.
+    /// The kept history as input for the pipeline timing.
+    fn pipeline_code(&self) -> Vec<pipeline::Instr> {
+        let next = |k: usize| self.history.get(k + 1).map_or(self.cpu.pc, |n| n.pc);
+        let instr = |(k, h): (usize, &Snap)| pipeline::Instr {
+            pc: h.pc,
+            kind: h.kind,
+            reads: h.reads.iter().map(|r| r.0).collect(),
+            writes: h.wrote.iter().map(|r| r.0).collect(),
+            next: next(k),
+        };
+        self.history.iter().enumerate().map(instr).collect()
+    }
+
     fn datapath_view(&self) -> Option<datapath::View> {
-        let s = self.history.back()?;
+        self.view_at(self.history.len().checked_sub(1)?)
+    }
+
+    /// What history entry `k` did, as the datapath shows it. The state after it is the next
+    /// entry, or the CPU for the last one.
+    fn view_at(&self, k: usize) -> Option<datapath::View> {
+        let s = self.history.get(k)?;
         let c = &self.cpu;
+        let (regs, f, hi, lo, next) = match self.history.get(k + 1) {
+            Some(n) => (n.regs, n.f, n.hi, n.lo, n.pc),
+            None => (c.regs, c.f, c.hi, c.lo, c.pc),
+        };
         let w = c.mem.word(s.pc);
         let (a, b) = (s.regs[(w >> 21) as usize & 31], s.regs[(w >> 16) as usize & 31]);
         let wb = s.wrote.iter().find_map(|&(l, _)| match l {
-            Loc::Reg(r) => Some((r, c.regs[r as usize])),
+            Loc::Reg(r) => Some((r, regs[r as usize])),
             _ => None,
         });
         let ea = a.wrapping_add(w as u16 as i16 as i32 as u32);
@@ -290,8 +317,9 @@ impl Sim {
             _ => None,
         };
         let rt = (w >> 16) as usize & 31;
+        let first_f = s.wrote.iter().find_map(|&(l, _)| if let Loc::F(r) = l { Some(f[r as usize]) } else { None });
         let mem = match s.kind {
-            Kind::Load => wb.map(|x| x.1).or_else(|| s.wrote.first().map(|&(l, _)| loc_value(c, l))),
+            Kind::Load => wb.map(|x| x.1).or(first_f),
             Kind::Store if s.reads.iter().any(|r| matches!(r.0, Loc::F(_))) => Some(s.f[rt]),
             Kind::Store => Some(b),
             _ => None,
@@ -302,7 +330,7 @@ impl Sim {
             reads: s.reads.iter().map(|r| r.0).collect(),
             writes: s.wrote.iter().map(|r| r.0).collect(),
         };
-        Some(datapath::View { pc: s.pc, w, flow, a, b, alu, mem, wb, next: c.pc, hi: c.hi, lo: c.lo })
+        Some(datapath::View { pc: s.pc, w, flow, a, b, alu, mem, wb, next, hi, lo })
     }
 }
 
@@ -354,6 +382,7 @@ enum Tab {
     Edit,
     Execute,
     Datapath,
+    Pipeline,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Bottom {
@@ -436,6 +465,9 @@ struct App {
     anim: (u64, Instant),
     /// A stage chosen by hand (stops the animation there).
     stage_pick: Option<usize>,
+    /// Pipeline view: the cycle shown (None follows the newest instruction) and forwarding.
+    pipe_cycle: Option<u64>,
+    forwarding: bool,
     /// Location whose history is shown in the "where from" window.
     origin: Option<Loc>,
     jump_line: Option<usize>,
@@ -479,6 +511,8 @@ impl Default for App {
             window_title: String::new(),
             anim: (0, Instant::now()),
             stage_pick: None,
+            pipe_cycle: None,
+            forwarding: true,
             origin: None,
             jump_line: None,
             error_lines: BTreeSet::new(),
@@ -524,6 +558,9 @@ impl eframe::App for App {
                     tab(ui, &mut self.tab, Tab::Datapath, &format!("{} Datapath", icon::FLOW_ARROW))
                         .on_hover_text("Watch each step travel through the CPU")
                         .on_disabled_hover_text("Assemble the program first (F3)");
+                    tab(ui, &mut self.tab, Tab::Pipeline, &format!("{} Pipeline", icon::ROWS))
+                        .on_hover_text("The same program on a 5-stage pipeline: overlap, stalls, forwarding, flushes")
+                        .on_disabled_hover_text("Assemble the program first (F3)");
                 });
             });
             ui.add_space(6.0);
@@ -531,6 +568,7 @@ impl eframe::App for App {
                 Tab::Edit => self.editor(ui),
                 Tab::Execute => self.execute(ui),
                 Tab::Datapath => self.datapath(ui),
+                Tab::Pipeline => self.pipeline(ui),
             }
         });
 
@@ -1735,6 +1773,103 @@ impl App {
         datapath::draw(ui, view.as_ref(), progress, current);
     }
 
+    fn pipeline(&mut self, ui: &mut Ui) {
+        let Some(s) = &self.sim else {
+            ui.label("Assemble the program first (F3).");
+            return;
+        };
+        let code = s.pipeline_code();
+        // ponytail: rescheduled every frame; cache by (steps, forwarding) if 5000 steps ever lag
+        let t = pipeline::schedule(&code, self.forwarding);
+        let first_step = s.steps + 1 - code.len() as u64;
+        let mut forwarding = self.forwarding;
+        let last = t.cycles.saturating_sub(1);
+        let newest = t.at.last().map_or(0, |a| a[0]);
+        let mut cycle = self.pipe_cycle.unwrap_or(newest).min(last);
+        let mut follow = self.pipe_cycle.is_none();
+        let weak = ui.visuals().weak_text_color();
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut forwarding, "Forwarding")
+                .on_hover_text("Pass results straight from the EX/MEM and MEM/WB registers to EX instead of waiting for write back");
+            if code.is_empty() {
+                return;
+            }
+            ui.add_space(6.0);
+            let stalls: u64 = (0..code.len()).map(|i| t.stalls(i)).sum();
+            let cpi = (t.cycles - 4) as f64 / code.len() as f64;
+            chip(ui, &format!("{} instructions", code.len()), weak);
+            chip(ui, &format!("{} cycles", t.cycles), weak);
+            chip(ui, &format!("CPI {cpi:.2}"), if cpi > 1.0 { STALL } else { FORWARD })
+                .on_hover_text("Cycles per instruction, not counting the 4 that fill the pipeline. 1.00 is ideal.");
+            chip(ui, &format!("{stalls} stalls"), if stalls > 0 { STALL } else { weak })
+                .on_hover_text("Cycles an instruction waited in IF or ID");
+            chip(ui, &format!("{} flushed", t.flushes.len()), weak)
+                .on_hover_text("Instructions fetched on the wrong path after a jump or a taken branch");
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.selectable_label(follow, "Newest").on_hover_text("Follow the newest instruction").clicked() {
+                    follow = true;
+                }
+                if ui.button(icon::CARET_RIGHT).on_hover_text("Next cycle (→)").clicked() {
+                    (cycle, follow) = ((cycle + 1).min(last), false);
+                }
+                if ui.add(egui::Slider::new(&mut cycle, 0..=last).show_value(false)).changed() {
+                    follow = false;
+                }
+                if ui.button(icon::CARET_LEFT).on_hover_text("Previous cycle (←)").clicked() {
+                    (cycle, follow) = (cycle.saturating_sub(1), false);
+                }
+                ui.label(RichText::new(format!("cycle {cycle} / {last}")).monospace().strong());
+            });
+        });
+        if code.is_empty() {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Step (F7) or Run: the executed instructions appear here as they would flow through a 5-stage pipeline.").weak());
+            self.forwarding = forwarding;
+            return;
+        }
+        if ui.memory(|m| m.focused().is_none()) {
+            ui.input(|i| {
+                if i.key_pressed(Key::ArrowLeft) {
+                    (cycle, follow) = (cycle.saturating_sub(1), false);
+                }
+                if i.key_pressed(Key::ArrowRight) {
+                    (cycle, follow) = ((cycle + 1).min(last), false);
+                }
+            });
+        }
+        ui.add_space(6.0);
+        // The chart starts with room for about eight rows; the rest goes to the drawing.
+        let chart_h = (ui.available_height() * 0.45).min(24.0 * 9.0 + 4.0);
+        let mut picked = None;
+        egui::Panel::top("pipeline_chart").frame(egui::Frame::NONE).resizable(true).default_size(chart_h).show(ui, |ui| {
+            picked = pipeline_chart(ui, s, &code, &t, first_step, cycle);
+        });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            ui.add_space(6.0);
+            let views: Vec<Option<(usize, bool, datapath::View)>> = (0..5)
+                .map(|st| t.in_stage(st, cycle).and_then(|(i, stalled)| Some((i, stalled, s.view_at(i)?))))
+                .collect();
+            let slots: [datapath::Slot; 5] = std::array::from_fn(|st| match &views[st] {
+                Some((i, stalled, v)) => datapath::Slot::Busy(v, pipe_color(first_step + *i as u64), disasm(v.w, v.pc), *stalled),
+                None => t
+                    .flushes
+                    .iter()
+                    .find(|f| st == 0 && f.fetched <= cycle && cycle < f.id.unwrap_or(f.gone) || st == 1 && f.id == Some(cycle))
+                    .map_or(datapath::Slot::Bubble, |f| datapath::Slot::Flushed(format!("0x{:08x}", f.pc))),
+            });
+            // The drawing is limited by height, so the stage cards go in a column beside it.
+            egui::Panel::left("stage_cards").frame(egui::Frame::NONE).resizable(false).exact_size(250.0).show(ui, |ui| {
+                stage_cards(ui, &slots);
+            });
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| datapath::draw_pipeline(ui, &slots));
+        });
+        self.forwarding = forwarding;
+        if let Some(c) = picked {
+            (cycle, follow) = (c, false);
+        }
+        self.pipe_cycle = (!follow).then_some(cycle);
+    }
+
     fn trace(&mut self, ui: &mut Ui) {
         let Some(s) = &self.sim else {
             ui.label(RichText::new("Assemble and step through a program to see its history here.").weak());
@@ -1982,6 +2117,242 @@ fn tab<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, value: T, label: &str)
 
 const STAGE_SECS: f32 = 0.22; // datapath animation: time per stage
 
+/// The colour of an instruction in the pipeline views, by its step number.
+fn pipe_color(step: u64) -> Color32 {
+    const PALETTE: [Color32; 5] = [
+        Color32::from_rgb(222, 96, 58),
+        Color32::from_rgb(80, 155, 230),
+        Color32::from_rgb(100, 185, 110),
+        Color32::from_rgb(190, 130, 225),
+        Color32::from_rgb(225, 175, 60),
+    ];
+    PALETTE[(step % 5) as usize]
+}
+
+/// An instruction shortened to fit a pipeline stage label.
+fn short(text: &str) -> String {
+    let t: String = text.chars().take(22).collect();
+    if t.len() < text.len() { format!("{t}…") } else { t }
+}
+
+/// Why instruction `i` waits: the register it needs and the instruction producing it.
+fn stall_reason(s: &Sim, code: &[pipeline::Instr], t: &pipeline::Timing, i: usize, first_step: u64) -> String {
+    let producer = code[i].reads.iter().filter(|l| !matches!(l, Loc::Mem(_))).filter_map(|&l| {
+        let p = (0..i).rev().find(|&p| code[p].writes.contains(&l))?;
+        Some((t.at[p][4], l, p))
+    });
+    match producer.max_by_key(|x| x.0) {
+        Some((_, l, p)) if t.at[p][4] >= t.at[i][1] => {
+            let what = disasm(s.cpu.mem.word(code[p].pc), code[p].pc);
+            format!("Waits for {l} from step {}: {what}", first_step + p as u64)
+        }
+        _ => "Waits because the instruction ahead is stalled".into(),
+    }
+}
+
+const STALL: Color32 = Color32::from_rgb(230, 160, 50);
+const FORWARD: Color32 = Color32::from_rgb(90, 200, 140);
+
+/// A small rounded tag.
+fn chip(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.5)))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(8, 1))
+        .show(ui, |ui| ui.label(RichText::new(text).small().color(color)))
+        .inner
+}
+
+/// Five cards, one per stage, saying what each holds in the selected cycle.
+fn stage_cards(ui: &mut Ui, slots: &[datapath::Slot; 5]) {
+    const NAMES: [&str; 5] = ["Fetch", "Decode", "Execute", "Memory", "Write back"];
+    let weak = ui.visuals().weak_text_color();
+    let text = ui.visuals().text_color();
+    ui.spacing_mut().item_spacing.y = 5.0;
+    {
+        for k in 0..5 {
+            let ui = &mut *ui;
+            let (color, what, tag) = match &slots[k] {
+                datapath::Slot::Busy(_, c, l, stalled) => (*c, l.as_str(), stalled.then_some(("stalled", STALL))),
+                datapath::Slot::Bubble => (weak, "bubble", None),
+                datapath::Slot::Flushed(pc) => (weak, pc.as_str(), Some(("flushed", weak))),
+            };
+            let busy = matches!(slots[k], datapath::Slot::Busy(..));
+            egui::Frame::new()
+                .fill(if busy { color.gamma_multiply(0.12) } else { Color32::TRANSPARENT })
+                .stroke(egui::Stroke::new(1.0, color.gamma_multiply(if busy { 0.8 } else { 0.35 })))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(pipeline::STAGES[k]).strong().color(if busy { color } else { weak })).on_hover_text(NAMES[k]);
+                        if let Some((tag, c)) = tag {
+                            ui.label(RichText::new(tag).small().color(c));
+                        }
+                        let what = RichText::new(what).monospace().color(if busy { text } else { weak });
+                        ui.add(egui::Label::new(what).truncate());
+                    });
+                });
+        }
+    }
+}
+
+/// The pipeline diagram: one row per instruction, one column per cycle. Returns a clicked cycle.
+fn pipeline_chart(ui: &mut Ui, s: &Sim, code: &[pipeline::Instr], t: &pipeline::Timing, first_step: u64, cycle: u64) -> Option<u64> {
+    use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2};
+    let (label_w, row_h) = (230.0, 24.0);
+    let width = ui.available_width();
+    let ncols = (((width - label_w) / 44.0) as u64).clamp(6, 60);
+    let cell_w = (width - label_w) / ncols as f32;
+    // The selected cycle sits about two thirds across, as far as the run allows.
+    let c0 = cycle.saturating_sub(ncols * 2 / 3).min(t.cycles.saturating_sub(ncols));
+    let c1 = c0 + ncols - 1;
+    // Rows: real instructions and wrong-path fetches, in fetch order.
+    let mut rows: Vec<(u64, Option<usize>, Option<usize>)> = Vec::new();
+    for (i, a) in t.at.iter().enumerate() {
+        if a[0] <= c1 && a[4] >= c0 {
+            rows.push((a[0], Some(i), None));
+        }
+    }
+    for (k, f) in t.flushes.iter().enumerate() {
+        if f.fetched <= c1 && f.gone >= c0 {
+            rows.push((f.fetched, None, Some(k)));
+        }
+    }
+    rows.sort_by_key(|r| r.0);
+    let text = ui.visuals().text_color();
+    let weak = ui.visuals().weak_text_color();
+    let font = FontId::monospace(12.0);
+    let small = FontId::proportional(11.0);
+    let x_at = |left: f32, c: u64| left + label_w + (c as f32 - c0 as f32) * cell_w; // signed: cells may start left of c0
+    let col_of = |left: f32, x: f32| (x > left + label_w).then(|| c0 + ((x - left - label_w) / cell_w) as u64);
+    let mut picked = None;
+
+    // Header with the cycle numbers, outside the scroll area so it stays in place.
+    let (head, head_resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+    let p = ui.painter_at(head);
+    p.text(pos2(head.left() + 8.0, head.center().y), Align2::LEFT_CENTER, "step   instruction", small.clone(), weak);
+    for c in (c0..=c1).filter(|&c| c < t.cycles) {
+        let r = Rect::from_min_size(pos2(x_at(head.left(), c) + 4.0, head.top() + 3.0), vec2(cell_w - 8.0, row_h - 6.0));
+        if c == cycle {
+            p.rect_filled(r, 9.0, ACCENT);
+        }
+        p.text(r.center(), Align2::CENTER_CENTER, c.to_string(), small.clone(), if c == cycle { Color32::WHITE } else { weak });
+    }
+    if head_resp.clicked() {
+        picked = head_resp.interact_pointer_pos().and_then(|at| col_of(head.left(), at.x));
+    }
+    head_resp.on_hover_text("Click a cycle to see what each stage holds");
+
+    // Scroll the instructions of a newly selected cycle into view.
+    let seen = ui.scope_id().with("pipeline_chart_cycle");
+    let jump = ui.data(|d| d.get_temp::<u64>(seen)) != Some(cycle);
+    ui.data_mut(|d| d.insert_temp(seen, cycle));
+
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let size = vec2(width, row_h * rows.len() as f32);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let painter = ui.painter_at(rect);
+        let x_of = |c: u64| x_at(rect.left(), c);
+        let pointer = resp.hover_pos();
+        let mut tip = None;
+        let mut live_rows: Option<Rect> = None;
+        let mut cell_rects = HashMap::new();
+        painter.rect_filled(Rect::from_min_size(pos2(x_of(cycle), rect.top()), vec2(cell_w, size.y)), 0.0, ACCENT.gamma_multiply(0.07));
+        for (row, &(_, ins, flush)) in rows.iter().enumerate() {
+            let y = rect.top() + row_h * row as f32;
+            let row_rect = Rect::from_min_size(pos2(rect.left(), y), vec2(width, row_h));
+            if pointer.is_some_and(|p| row_rect.contains(p)) {
+                painter.rect_filled(row_rect, 4.0, text.gamma_multiply(0.04));
+            }
+            let mid = y + row_h / 2.0;
+            let cell = |c: u64| Rect::from_min_size(pos2(x_of(c) + 2.0, y + 2.0), vec2(cell_w - 4.0, row_h - 4.0));
+            let draw_cell = |c: u64, name: &str, fill: Color32, stroke: Stroke, ink: Color32| {
+                let r = cell(c);
+                painter.rect(r, 5.0, fill, stroke, StrokeKind::Inside);
+                painter.text(r.center(), Align2::CENTER_CENTER, name, small.clone(), ink);
+                pointer.is_some_and(|p| r.contains(p))
+            };
+            if let Some(i) = ins {
+                let step = first_step + i as u64;
+                let color = pipe_color(step);
+                let a = t.at[i];
+                let live = a[0] <= cycle && cycle <= a[4];
+                if live {
+                    live_rows = Some(live_rows.map_or(row_rect, |r| r.union(row_rect)));
+                }
+                let label = disasm(s.cpu.mem.word(code[i].pc), code[i].pc);
+                painter.circle_filled(pos2(rect.left() + 10.0, mid), 4.0, color);
+                painter.text(pos2(rect.left() + 48.0, mid), Align2::RIGHT_CENTER, step.to_string(), font.clone(), weak);
+                painter.text(pos2(rect.left() + 58.0, mid), Align2::LEFT_CENTER, short(&label), font.clone(), if live { text } else { weak });
+                for (st, name) in pipeline::STAGES.iter().enumerate() {
+                    cell_rects.insert((i, st), cell(a[st]));
+                    if a[st] < c0 || a[st] > c1 {
+                        continue;
+                    }
+                    let now = a[st] == cycle;
+                    let stroke = Stroke::new(if now { 1.8 } else { 1.0 }, color);
+                    if draw_cell(a[st], name, color.gamma_multiply(if now { 0.6 } else { 0.25 }), stroke, text) {
+                        tip = Some(format!("Step {step}: {label}\n{name} in cycle {}", a[st]));
+                    }
+                }
+                // Stalls: waiting in IF or ID.
+                for st in 0..2 {
+                    for c in (a[st] + 1..a[st + 1]).filter(|c| (c0..=c1).contains(c)) {
+                        if draw_cell(c, "stall", STALL.gamma_multiply(0.15), Stroke::new(1.0, STALL.gamma_multiply(0.7)), STALL) {
+                            tip = Some(format!("Stalled in {}\n{}", pipeline::STAGES[st], stall_reason(s, code, t, i, first_step)));
+                        }
+                    }
+                }
+            }
+            if let Some(k) = flush {
+                let f = &t.flushes[k];
+                painter.text(pos2(rect.left() + 58.0, mid), Align2::LEFT_CENTER, format!("0x{:08x}  flushed", f.pc), font.clone(), weak);
+                let by = disasm(s.cpu.mem.word(code[f.after].pc), code[f.after].pc);
+                let mut cells: Vec<(u64, &str)> = (f.fetched..f.id.unwrap_or(f.gone)).map(|c| (c, if c == f.fetched { "IF" } else { "stall" })).collect();
+                cells.extend(f.id.map(|c| (c, "ID")));
+                for (c, name) in cells.into_iter().filter(|(c, _)| (c0..=c1).contains(c)) {
+                    if draw_cell(c, name, Color32::TRANSPARENT, Stroke::new(1.0, weak.gamma_multiply(0.6)), weak) {
+                        tip = Some(format!("Fetched on the wrong path and thrown away:\n{by} changed the next PC"));
+                    }
+                }
+                if (c0..=c1).contains(&f.gone) {
+                    painter.text(cell(f.gone).center(), Align2::CENTER_CENTER, icon::X, small.clone(), weak);
+                }
+            }
+        }
+        // Forwarding: from the stage that has the value to the EX that uses it.
+        for f in &t.forwards {
+            let (Some(from), Some(to)) = (cell_rects.get(&(f.from, f.stage - 1)), cell_rects.get(&(f.to, 2))) else { continue };
+            if t.at[f.from][f.stage - 1] < c0 || t.at[f.to][2] > c1 {
+                continue;
+            }
+            // The value leaves at the end of one cycle and enters EX at the start of the next:
+            // a vertical arrow in the gap between the two cells.
+            let x = (from.right() + to.left()) / 2.0;
+            let (a, b) = (pos2(x, from.center().y), pos2(x, to.center().y));
+            painter.line_segment([a, b - vec2(0.0, 5.0)], Stroke::new(2.0, FORWARD));
+            painter.circle_filled(a, 3.0, FORWARD);
+            painter.add(egui::Shape::convex_polygon(vec![b, b - vec2(4.0, 6.0), b - vec2(-4.0, 6.0)], FORWARD, Stroke::NONE));
+            if pointer.is_some_and(|p| Rect::from_two_pos(a, b).expand2(vec2(5.0, 0.0)).contains(p)) {
+                let src = if f.stage == 3 { "EX/MEM" } else { "MEM/WB" };
+                tip = Some(format!("Forwarding: {} goes from the {src} register straight into EX", f.loc));
+            }
+        }
+        if jump && let Some(r) = live_rows {
+            ui.scroll_to_rect(r, Some(Align::Center));
+        }
+        if resp.clicked() {
+            picked = resp.interact_pointer_pos().and_then(|at| col_of(rect.left(), at.x));
+        }
+        if let Some(text) = tip {
+            resp.on_hover_text_at_pointer(text);
+        }
+    });
+    picked.filter(|&c| c < t.cycles)
+}
+
 fn reg_loc(k: usize) -> Option<Loc> {
     match k {
         0..32 => Some(Loc::Reg(k as u8)),
@@ -2180,6 +2551,10 @@ const OVERVIEW: &[(&str, &str)] = &[
     (
         "Datapath tab",
         "The single-cycle CPU, with the path of the last executed instruction lit up stage by stage (IF fetch, ID decode, EX execute, MEM memory, WB write back) and the values on the wires. The control signals are drawn on the units they drive. Hover a wire or a unit for what it is; click a stage (or use the arrows) to stop there; Replay plays the step again. In the Registers panel, the registers the instruction read are outlined and the one it wrote is filled.",
+    ),
+    (
+        "Pipeline tab",
+        "The executed instructions replayed on a classic 5-stage pipeline (no delay slot, branches predicted not taken). The chart has one row per instruction and one column per cycle: stall cells show an instruction waiting for a value, green arrows show forwarding, and grey rows are wrong-path fetches thrown away after a jump (resolved in ID) or a taken branch (resolved in EX). Click a cycle, drag the slider or use the arrow keys: the cards and the drawing show what each stage holds in that cycle. Turn Forwarding off to see how many more stalls the program needs.",
     ),
     (
         "Trace and where a value comes from",
@@ -2411,6 +2786,37 @@ mod tests {
                 assert_eq!(rmars::flow::signals(&v.flow).join(" "), *sig, "{at}: signals");
             }
         }
+    }
+
+    /// A real program through the pipeline: a load-use stall, forwarding and a taken branch.
+    #[test]
+    fn pipeline_from_executed_program() {
+        let src = "
+                .data
+        x:      .word 4
+                .text
+                la   $s0, x
+                lw   $t0, 0($s0)
+                add  $t1, $t0, $t0
+                bne  $t1, $zero, done
+                nop
+        done:   addi $t2, $t1, 1
+        ";
+        let mut s = Sim::new(asm::assemble(src, "t").unwrap(), src, false);
+        let mut out = Vec::new();
+        while s.step(&mut out).is_none() {}
+        let code = s.pipeline_code();
+        let mnemonics: Vec<&str> = code.iter().map(|c| mnemonic(s.cpu.mem.word(c.pc))).collect();
+        assert_eq!(mnemonics, ["lui", "ori", "lw", "add", "bne", "addi"]);
+        let t = pipeline::schedule(&code, true);
+        assert_eq!(t.stalls(3), 1, "add waits one cycle for the lw");
+        assert!(t.forwards.iter().any(|f| f.from == 2 && f.to == 3 && f.stage == 4), "lw → add from MEM/WB");
+        assert!(t.forwards.iter().any(|f| f.from == 0 && f.to == 1), "lui → ori through $at");
+        assert_eq!(t.flushes.len(), 2, "the taken bne flushes two fetches");
+        assert_eq!(t.flushes[0].pc, code[4].pc + 4);
+        assert_eq!(t.in_stage(2, t.at[5][2]).map(|x| x.0), Some(5));
+        let slow = pipeline::schedule(&code, false);
+        assert!(slow.cycles > t.cycles, "without forwarding it takes longer");
     }
 
     /// The less common routes: link on a branch, madd, unaligned loads, the FP unit.

@@ -266,84 +266,150 @@ pub fn value(id: &str, v: &View) -> Option<String> {
     })
 }
 
+/// How a wire is drawn: lit in a colour, with the value it carries and how much of it is
+/// drawn so far (it grows while its stage plays).
+struct Lit {
+    color: Color32,
+    value: Option<String>,
+    part: f32,
+}
+
+/// Everything that varies between the single-cycle and the pipelined drawing.
+struct Scene<'a> {
+    wire: &'a dyn Fn(&Wire) -> Option<Lit>,
+    /// Per stage: background tint, label, label colour.
+    bands: [(Option<Color32>, String, Color32); 5],
+    badges: Option<[&'static str; 9]>,
+}
+
 /// Draws the datapath. `progress` runs from 0 to 5 through the stages; 5 shows everything.
 /// `current` is the stage to highlight.
 pub fn draw(ui: &mut Ui, view: Option<&View>, progress: f32, current: Option<usize>) {
+    let lit: Vec<&str> = view.map(route).unwrap_or_default();
+    let wire = |w: &Wire| {
+        let on = lit.contains(&w.id) && (w.stage as f32) < progress;
+        on.then(|| Lit {
+            color: ACCENT,
+            value: view.and_then(|v| value(w.id, v)),
+            part: if w.stage as f32 >= progress.floor() { progress.fract() } else { 1.0 },
+        })
+    };
+    let text = ui.visuals().text_color();
+    let current = current.filter(|_| view.is_some());
+    let bands = std::array::from_fn(|k| {
+        let label = STAGES[k].split_whitespace().next().unwrap().to_string();
+        match current == Some(k) {
+            true => (Some(ACCENT.gamma_multiply(0.07)), label, ACCENT),
+            false => ((k % 2 == 1).then(|| text.gamma_multiply(0.025)), label, text.gamma_multiply(0.35)),
+        }
+    });
+    let badges = view.filter(|_| progress > 1.0).map(|v| signals(&v.flow));
+    render(ui, &Scene { wire: &wire, bands, badges });
+}
+
+/// What a pipeline stage holds in a given cycle.
+pub enum Slot<'a> {
+    Bubble,
+    Flushed(String),
+    /// An instruction, its colour, a short label, and whether it is stalled there.
+    Busy(&'a View, Color32, String, bool),
+}
+
+/// Draws the pipelined datapath: each stage lit by the instruction it holds, in its colour.
+pub fn draw_pipeline(ui: &mut Ui, slots: &[Slot; 5]) {
+    let routes: Vec<Vec<&str>> = slots.iter().map(|s| if let Slot::Busy(v, ..) = s { route(v) } else { Vec::new() }).collect();
+    let wire = |w: &Wire| {
+        // In a pipeline the next PC is chosen while fetching.
+        let stage = if w.id == "next" { 0 } else { w.stage };
+        let Slot::Busy(v, color, _, stalled) = &slots[stage] else { return None };
+        routes[stage].contains(&w.id).then(|| Lit {
+            color: if *stalled { color.gamma_multiply(0.55) } else { *color },
+            value: if *stalled { None } else { value(w.id, v) },
+            part: 1.0,
+        })
+    };
+    // The stage cards above the drawing say what each band holds.
+    let bands = std::array::from_fn(|k| match &slots[k] {
+        Slot::Busy(_, c, ..) => (Some(c.gamma_multiply(0.07)), String::new(), *c),
+        _ => (None, String::new(), Color32::TRANSPARENT),
+    });
+    render(ui, &Scene { wire: &wire, bands, badges: None });
+}
+
+fn render(ui: &mut Ui, scene: &Scene) {
     let avail = ui.available_rect_before_wrap();
     let scale = (avail.width() / W).min(avail.height() / H);
     let origin = avail.center() - vec2(W, H) * scale / 2.0;
     let p = |(x, y): (f32, f32)| origin + vec2(x, y) * scale;
     let (resp, painter) = ui.allocate_painter(avail.size(), egui::Sense::hover());
-    let lit: Vec<&str> = view.map(route).unwrap_or_default();
     let dim = ui.visuals().weak_text_color().gamma_multiply(0.45);
     let text = ui.visuals().text_color();
     let fill = ui.visuals().extreme_bg_color;
     let small = FontId::monospace((10.5 * scale).clamp(8.0, 13.0));
     let font = FontId::proportional((12.5 * scale).clamp(9.0, 15.0));
-    let reached = |w: &Wire| lit.contains(&w.id) && (w.stage as f32) < progress;
+    let lit: Vec<Option<Lit>> = WIRES.iter().map(|w| (scene.wire)(w)).collect();
     let pointer = resp.hover_pos();
     let mut tip: Option<String> = None;
 
-    // Stage bands behind everything; the current one is tinted while it plays.
-    let current = current.filter(|_| view.is_some());
+    // Stage bands behind everything.
     for (k, &(x0, x1)) in BANDS.iter().enumerate() {
         let r = Rect::from_min_max(p((x0, 0.)), p((x1, H)));
-        let on = current == Some(k);
-        if on {
-            painter.rect_filled(r, 0.0, ACCENT.gamma_multiply(0.07));
-        } else if k % 2 == 1 {
-            painter.rect_filled(r, 0.0, text.gamma_multiply(0.025));
+        let (tint, label, color) = &scene.bands[k];
+        if let Some(t) = tint {
+            painter.rect_filled(r, 0.0, *t);
         }
-        let label = STAGES[k].split_whitespace().next().unwrap();
-        let color = if on { ACCENT } else { text.gamma_multiply(0.35) };
-        painter.text(p(((x0 + x1) / 2.0, H - 8.0)), Align2::CENTER_CENTER, label, font.clone(), color);
+        if !label.is_empty() {
+            let g = painter.layout_no_wrap(label.clone(), small.clone(), *color);
+            let at = p(((x0 + x1) / 2.0, H - 8.0)) - g.size() / 2.0;
+            painter.with_clip_rect(r).galley(at, g, *color);
+        }
     }
 
     // The wire under the pointer, if any.
     let hovered = pointer.and_then(|at| {
-        WIRES.iter().filter(|w| w.pts.len() >= 2).find(|w| {
-            w.pts.windows(2).any(|s| dist_to_segment(at, p(s[0]), p(s[1])) < 5.0)
-        })
+        WIRES.iter().position(|w| w.pts.len() >= 2 && w.pts.windows(2).any(|s| dist_to_segment(at, p(s[0]), p(s[1])) < 5.0))
     });
 
     // Wires: unlit first, so lit ones draw on top.
     let mut labels = Vec::new();
     for pass in [false, true] {
-        for w in WIRES.iter().filter(|w| w.pts.len() >= 2 && reached(w) == pass) {
+        for (k, w) in WIRES.iter().enumerate().filter(|(k, w)| w.pts.len() >= 2 && lit[*k].is_some() == pass) {
             let pts: Vec<Pos2> = w.pts.iter().map(|&q| p(q)).collect();
-            let is_hovered = hovered.is_some_and(|h| h.id == w.id);
-            let (color, width) = match (pass, is_hovered) {
-                (true, true) => (ACCENT, 4.0),
-                (true, false) => (ACCENT, 2.6),
-                (false, true) => (text.gamma_multiply(0.7), 2.4),
-                (false, false) => (dim, 1.3),
+            let is_hovered = hovered == Some(k);
+            let (color, width) = match (&lit[k], is_hovered) {
+                (Some(l), true) => (l.color, 4.0),
+                (Some(l), false) => (l.color, 2.6),
+                (None, true) => (text.gamma_multiply(0.7), 2.4),
+                (None, false) => (dim, 1.3),
             };
-            // The wire of the current stage grows along its length.
-            let part = if pass && w.stage as f32 >= progress.floor() { progress.fract() } else { 1.0 };
+            let part = lit[k].as_ref().map_or(1.0, |l| l.part);
             let pts = if part < 1.0 { cut(&pts, part) } else { pts };
             painter.add(Shape::line(pts.clone(), Stroke::new(width, color)));
             if part >= 1.0 {
                 arrow(&painter, pts[pts.len() - 2], pts[pts.len() - 1], color, 4.0 * scale.max(0.8));
-                if pass && let Some(s) = view.and_then(|v| value(w.id, v)) {
-                    labels.push((longest_mid(&pts), s));
+                if let Some(Lit { value: Some(v), color, .. }) = &lit[k] {
+                    labels.push((longest_mid(&pts), v.clone(), *color));
                 }
             }
         }
     }
-    if let Some(w) = hovered {
-        let val = view.filter(|_| reached(w)).and_then(|v| value(w.id, v));
-        tip = Some(match val {
-            Some(v) => format!("{}: {v}", w.name),
-            None if lit.contains(&w.id) => format!("{} (not reached yet)", w.name),
-            None => format!("{} (not used by this instruction)", w.name),
+    if let Some(k) = hovered {
+        let w = &WIRES[k];
+        tip = Some(match &lit[k] {
+            Some(Lit { value: Some(v), .. }) => format!("{}: {v}", w.name),
+            Some(_) => w.name.to_string(),
+            None => format!("{} (not used now)", w.name),
         });
     }
 
-    // Units.
+    // Units, outlined in the colour of a lit wire that reaches them.
     for u in UNITS {
-        let on = u.wires.iter().any(|id| WIRES.iter().any(|w| w.id == *id && reached(w)));
+        let on = u.wires.iter().find_map(|id| WIRES.iter().position(|w| w.id == *id).and_then(|k| lit[k].as_ref())).map(|l| l.color);
         let r = Rect::from_min_size(p((u.r[0], u.r[1])), vec2(u.r[2], u.r[3]) * scale);
-        let stroke = if on { Stroke::new(2.2, ACCENT) } else { Stroke::new(1.2, dim.gamma_multiply(1.6)) };
+        let stroke = match on {
+            Some(c) => Stroke::new(2.2, c),
+            None => Stroke::new(1.2, dim.gamma_multiply(1.6)),
+        };
         match u.form {
             Form::Box => {
                 painter.rect(r, 6.0 * scale, fill, stroke, egui::StrokeKind::Inside);
@@ -372,25 +438,24 @@ pub fn draw(ui: &mut Ui, view: Option<&View>, progress: f32, current: Option<usi
         }
         if !u.label.is_empty() {
             let c = if matches!(u.form, Form::Alu) { r.center() + vec2(r.width() * 0.12, 0.0) } else { r.center() };
-            painter.text(c, Align2::CENTER_CENTER, u.label, font.clone(), if on { text } else { text.gamma_multiply(0.7) });
+            painter.text(c, Align2::CENTER_CENTER, u.label, font.clone(), if on.is_some() { text } else { text.gamma_multiply(0.7) });
         }
         if pointer.is_some_and(|at| r.contains(at)) {
             tip = Some(u.tip.to_string());
         }
     }
 
-    // Values on top of everything, on a small backdrop.
-    for (at, s) in labels {
+    // Values on top of everything, on a small backdrop in the wire's colour.
+    for (at, s, color) in labels {
         let g = painter.layout_no_wrap(s, small.clone(), text);
         let r = Rect::from_center_size(at - vec2(0.0, 9.0 * scale.max(0.8)), g.size() + vec2(6.0, 2.0));
         painter.rect_filled(r, 3.0, fill.gamma_multiply(0.92));
-        painter.rect_stroke(r, 3.0, Stroke::new(1.0, ACCENT.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        painter.rect_stroke(r, 3.0, Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
         painter.galley(r.min + vec2(3.0, 1.0), g, text);
     }
 
-    // Control signals on the units they drive, once decode has produced them.
-    if let Some(v) = view.filter(|_| progress > 1.0) {
-        let values = signals(&v.flow);
+    // Control signals on the units they drive.
+    if let Some(values) = scene.badges {
         for (k, &at) in BADGES.iter().enumerate() {
             let val = values[k];
             let on = !matches!(val, "0" | "X" | "XX" | "00");
